@@ -8,7 +8,11 @@ pub fn asls(Spectrum, asymmetry? : Double, options? : IterationOptions) -> Basel
 
 pub fn fit_polynomial(Array[Double], Array[Double], Int) -> Polynomial raise SpectralError
 
+pub fn interval_mask(Spectrum, Array[(Double, Double)]) -> Array[Bool] raise SpectralError
+
 pub fn iteration_options(lambda? : Double, max_iterations? : Int, tolerance? : Double) -> IterationOptions
+
+pub fn masked_polynomial_baseline(Spectrum, Array[Bool], degree? : Int) -> BaselineResult raise SpectralError
 
 pub fn mean(Array[Double]) -> Double raise SpectralError
 
