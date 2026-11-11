@@ -16,6 +16,8 @@ pub fn crop(Spectrum, Double, Double) -> Spectrum raise SpectralError
 
 pub fn fit_polynomial(Array[Double], Array[Double], Int) -> Polynomial raise SpectralError
 
+pub fn fit_scatter(Array[Spectrum]) -> ScatterModel raise SpectralError
+
 pub fn integrate_band(Spectrum, Double, Double, remove_chord? : Bool) -> BandMetrics raise SpectralError
 
 pub fn interpolate(Spectrum, Double) -> Double raise SpectralError
@@ -49,6 +51,8 @@ pub fn resample(Spectrum, Array[Double]) -> Spectrum raise SpectralError
 pub fn root_mean_square(Array[Double]) -> Double raise SpectralError
 
 pub fn sample_deviation(Array[Double]) -> Double raise SpectralError
+
+pub fn scatter_reference(Spectrum) -> ScatterModel raise SpectralError
 
 pub fn snip(Spectrum, half_window? : Int, decreasing? : Bool, count_transform? : Bool) -> BaselineResult raise SpectralError
 
@@ -110,6 +114,21 @@ pub fn Polynomial::coefficients(Self) -> Array[Double]
 pub fn Polynomial::degree(Self) -> Int
 pub fn Polynomial::evaluate(Self, Double, derivative? : Int) -> Double raise SpectralError
 pub fn Polynomial::scale(Self) -> Double
+
+pub struct ScatterModel {
+  reference : Spectrum
+  reference_mean : Double
+  reference_energy : Double
+}
+pub fn ScatterModel::reference(Self) -> Spectrum raise SpectralError
+pub fn ScatterModel::transform(Self, Spectrum, axis_tolerance? : Double) -> ScatterResult raise SpectralError
+
+pub(all) struct ScatterResult {
+  spectrum : Spectrum
+  intercept : Double
+  slope : Double
+  residual_rms : Double
+}
 
 pub struct Spectrum {
   axis : Array[Double]
