@@ -1,0 +1,45 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "Qjoy127/moonspectralprep"
+
+// Values
+pub fn iteration_options(lambda? : Double, max_iterations? : Int, tolerance? : Double) -> IterationOptions
+
+pub fn spectrum(Array[Double], Array[Double]) -> Spectrum raise SpectralError
+
+pub fn validate_iteration_options(IterationOptions) -> Unit raise SpectralError
+
+// Errors
+pub(all) suberror SpectralError {
+  Invalid(String)
+  Numerical(String)
+  Budget(String)
+}
+
+// Types and methods
+pub(all) struct BaselineResult {
+  baseline : Array[Double]
+  corrected : Array[Double]
+  weights : Array[Double]
+  iterations : Int
+  converged : Bool
+  relative_change : Double
+}
+
+pub(all) struct IterationOptions {
+  lambda : Double
+  max_iterations : Int
+  tolerance : Double
+}
+
+pub struct Spectrum {
+  axis : Array[Double]
+  values : Array[Double]
+}
+pub fn Spectrum::axis(Self) -> Array[Double]
+pub fn Spectrum::length(Self) -> Int
+pub fn Spectrum::values(Self) -> Array[Double]
+pub fn Spectrum::with_values(Self, Array[Double]) -> Self raise SpectralError
+
+// Type aliases
+
+// Traits
