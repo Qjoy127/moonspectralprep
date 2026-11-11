@@ -40,6 +40,8 @@ pub fn median_absolute_deviation(Array[Double]) -> Double raise SpectralError
 
 pub fn median_filter(Spectrum, window? : Int) -> Spectrum raise SpectralError
 
+pub fn pipeline(Array[Step], maximum_work? : Double, require_convergence? : Bool) -> Pipeline raise SpectralError
+
 pub fn quality(Spectrum) -> QualityMetrics raise SpectralError
 
 pub fn quantile(Array[Double], Double) -> Double raise SpectralError
@@ -122,6 +124,19 @@ pub(all) struct IterationOptions {
   tolerance : Double
 }
 
+pub struct Pipeline {
+  steps : Array[Step]
+  maximum_work : Double
+  require_convergence : Bool
+}
+pub fn Pipeline::run(Self, Spectrum) -> PipelineResult raise SpectralError
+
+pub(all) struct PipelineResult {
+  spectrum : Spectrum
+  trace : Array[StepReport]
+  estimated_work : Double
+}
+
 pub struct Polynomial {
   coefficients : Array[Double]
   center : Double
@@ -154,7 +169,7 @@ pub struct ScatterModel {
 pub fn ScatterModel::reference(Self) -> Spectrum raise SpectralError
 pub fn ScatterModel::transform(Self, Spectrum, axis_tolerance? : Double) -> ScatterResult raise SpectralError
 
-pub enum ScatterOutcome {
+pub(all) enum ScatterOutcome {
   Corrected(Int, ScatterResult)
   Rejected(Int, String)
 }
@@ -175,6 +190,35 @@ pub fn Spectrum::length(Self) -> Int
 pub fn Spectrum::subtract_baseline(Self, Array[Double]) -> Self raise SpectralError
 pub fn Spectrum::values(Self) -> Array[Double]
 pub fn Spectrum::with_values(Self, Array[Double]) -> Self raise SpectralError
+
+pub(all) enum Step {
+  Asls(Double, IterationOptions)
+  Arpls(IterationOptions)
+  Snip(Int, Bool, Bool)
+  PolynomialBaseline(Array[Bool], Int)
+  LocalPolynomial(Int, Int, Int)
+  Median(Int)
+  Snv
+  UnitVector
+  RangeNormalize
+  Scatter(ScatterModel)
+  Affine(Double, Double)
+  Crop(Double, Double)
+  Resample(Array[Double])
+  Absorbance(Bool)
+  Transmittance(Bool)
+}
+
+pub(all) struct StepReport {
+  name : String
+  input_samples : Int
+  output_samples : Int
+  rms_before : Double
+  rms_after : Double
+  iterations : Int?
+  converged : Bool?
+  relative_change : Double?
+}
 
 // Type aliases
 

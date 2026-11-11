@@ -48,7 +48,7 @@ pub fn summarize_batch(
 }
 
 ///|
-pub enum ScatterOutcome {
+pub(all) enum ScatterOutcome {
   Corrected(Int32, ScatterResult)
   Rejected(Int32, String)
 }
