@@ -6,6 +6,8 @@ pub fn arpls(Spectrum, options? : IterationOptions) -> BaselineResult raise Spec
 
 pub fn asls(Spectrum, asymmetry? : Double, options? : IterationOptions) -> BaselineResult raise SpectralError
 
+pub fn fit_polynomial(Array[Double], Array[Double], Int) -> Polynomial raise SpectralError
+
 pub fn iteration_options(lambda? : Double, max_iterations? : Int, tolerance? : Double) -> IterationOptions
 
 pub fn mean(Array[Double]) -> Double raise SpectralError
@@ -54,6 +56,17 @@ pub(all) struct IterationOptions {
   max_iterations : Int
   tolerance : Double
 }
+
+pub struct Polynomial {
+  coefficients : Array[Double]
+  center : Double
+  scale : Double
+}
+pub fn Polynomial::center(Self) -> Double
+pub fn Polynomial::coefficients(Self) -> Array[Double]
+pub fn Polynomial::degree(Self) -> Int
+pub fn Polynomial::evaluate(Self, Double, derivative? : Int) -> Double raise SpectralError
+pub fn Polynomial::scale(Self) -> Double
 
 pub struct Spectrum {
   axis : Array[Double]
