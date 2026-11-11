@@ -98,6 +98,9 @@ pub(all) suberror SpectralError {
   Numerical(String)
   Budget(String)
 }
+pub fn SpectralError::output(Self, &Logger) -> Unit
+pub fn SpectralError::to_string(Self) -> String
+pub impl Show for SpectralError
 
 // Types and methods
 pub(all) struct BandMetrics {

@@ -125,3 +125,11 @@ pub fn validate_iteration_options(
     raise Invalid("tolerance must lie in (0,1]")
   }
 }
+
+///|
+pub impl Show for SpectralError with fn output(self, logger) {
+  logger.write_string(error_message(self))
+}
+
+///|
+pub extend SpectralError with Show::{to_string, output}
