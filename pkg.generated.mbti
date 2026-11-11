@@ -22,6 +22,10 @@ pub fn stable_sum(Array[Double]) -> Double raise SpectralError
 
 pub fn validate_iteration_options(IterationOptions) -> Unit raise SpectralError
 
+pub fn whittaker(Array[Double], Array[Double], Double) -> Array[Double] raise SpectralError
+
+pub fn whittaker_objective(Array[Double], Array[Double], Array[Double], Double) -> Double raise SpectralError
+
 // Errors
 pub(all) suberror SpectralError {
   Invalid(String)
