@@ -4,7 +4,21 @@ package "Qjoy127/moonspectralprep"
 // Values
 pub fn iteration_options(lambda? : Double, max_iterations? : Int, tolerance? : Double) -> IterationOptions
 
+pub fn mean(Array[Double]) -> Double raise SpectralError
+
+pub fn median_absolute_deviation(Array[Double]) -> Double raise SpectralError
+
+pub fn quantile(Array[Double], Double) -> Double raise SpectralError
+
+pub fn relative_rms(Array[Double], Array[Double]) -> Double raise SpectralError
+
+pub fn root_mean_square(Array[Double]) -> Double raise SpectralError
+
+pub fn sample_deviation(Array[Double]) -> Double raise SpectralError
+
 pub fn spectrum(Array[Double], Array[Double]) -> Spectrum raise SpectralError
+
+pub fn stable_sum(Array[Double]) -> Double raise SpectralError
 
 pub fn validate_iteration_options(IterationOptions) -> Unit raise SpectralError
 
