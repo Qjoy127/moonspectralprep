@@ -12,11 +12,15 @@ pub fn interval_mask(Spectrum, Array[(Double, Double)]) -> Array[Bool] raise Spe
 
 pub fn iteration_options(lambda? : Double, max_iterations? : Int, tolerance? : Double) -> IterationOptions
 
+pub fn local_polynomial(Spectrum, window? : Int, degree? : Int, derivative? : Int) -> Spectrum raise SpectralError
+
 pub fn masked_polynomial_baseline(Spectrum, Array[Bool], degree? : Int) -> BaselineResult raise SpectralError
 
 pub fn mean(Array[Double]) -> Double raise SpectralError
 
 pub fn median_absolute_deviation(Array[Double]) -> Double raise SpectralError
+
+pub fn median_filter(Spectrum, window? : Int) -> Spectrum raise SpectralError
 
 pub fn quantile(Array[Double], Double) -> Double raise SpectralError
 
