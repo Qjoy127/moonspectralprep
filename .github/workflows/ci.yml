@@ -1,0 +1,47 @@
+name: CI
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [wasm-gc, wasm, js, native]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pinned official MoonBit SDK
+        env:
+          MOONBIT_INSTALL_VERSION: 0.10.15+943464bfa
+        run: |
+          curl --fail --location https://cli.moonbitlang.com/install/unix.sh -o /tmp/moonbit-install.sh
+          bash /tmp/moonbit-install.sh
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+      - name: Inspect sources and generated interfaces
+        run: |
+          moon version --all
+          moon info
+          moon fmt --check
+          git diff --exit-code
+          python scripts/check_project.py
+      - name: Strict target validation
+        run: |
+          moon check --deny-warn --target ${{ matrix.target }}
+          moon test --deny-warn --target ${{ matrix.target }}
+          moon build --deny-warn --target ${{ matrix.target }}
+          moon run examples/raman --target ${{ matrix.target }}
+          moon run examples/nir --target ${{ matrix.target }}
+          moon run examples/alignment --target ${{ matrix.target }}
+      - name: Independent numerical comparisons
+        run: |
+          python -m pip install -r scripts/requirements-oracle.txt
+          python scripts/verify_numerics.py --target ${{ matrix.target }}

@@ -3,3 +3,4 @@ target/
 .mooncakes/
 *.zip
 __pycache__/
+.venv/
