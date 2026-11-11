@@ -1,0 +1,6 @@
+import {
+  "Qjoy127/moonspectralprep" @prep,
+  "moonbitlang/core/math",
+}
+
+pkgtype(kind: "executable")
