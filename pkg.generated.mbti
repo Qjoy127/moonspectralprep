@@ -10,9 +10,13 @@ pub fn arpls(Spectrum, options? : IterationOptions) -> BaselineResult raise Spec
 
 pub fn asls(Spectrum, asymmetry? : Double, options? : IterationOptions) -> BaselineResult raise SpectralError
 
+pub fn band_ratio(BandMetrics, BandMetrics, minimum_area? : Double) -> Double raise SpectralError
+
 pub fn crop(Spectrum, Double, Double) -> Spectrum raise SpectralError
 
 pub fn fit_polynomial(Array[Double], Array[Double], Int) -> Polynomial raise SpectralError
+
+pub fn integrate_band(Spectrum, Double, Double, remove_chord? : Bool) -> BandMetrics raise SpectralError
 
 pub fn interpolate(Spectrum, Double) -> Double raise SpectralError
 
@@ -72,6 +76,15 @@ pub(all) suberror SpectralError {
 }
 
 // Types and methods
+pub(all) struct BandMetrics {
+  area : Double
+  positive_area : Double
+  positive_centroid : Double?
+  height : Double
+  height_position : Double
+  sampled_points : Int
+}
+
 pub(all) struct BaselineResult {
   baseline : Array[Double]
   corrected : Array[Double]
