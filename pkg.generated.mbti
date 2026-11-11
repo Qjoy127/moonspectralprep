@@ -10,9 +10,15 @@ pub fn arpls(Spectrum, options? : IterationOptions) -> BaselineResult raise Spec
 
 pub fn asls(Spectrum, asymmetry? : Double, options? : IterationOptions) -> BaselineResult raise SpectralError
 
+pub fn crop(Spectrum, Double, Double) -> Spectrum raise SpectralError
+
 pub fn fit_polynomial(Array[Double], Array[Double], Int) -> Polynomial raise SpectralError
 
+pub fn interpolate(Spectrum, Double) -> Double raise SpectralError
+
 pub fn interval_mask(Spectrum, Array[(Double, Double)]) -> Array[Bool] raise SpectralError
+
+pub fn is_uniform_axis(Spectrum, tolerance? : Double) -> Bool raise SpectralError
 
 pub fn iteration_options(lambda? : Double, max_iterations? : Int, tolerance? : Double) -> IterationOptions
 
@@ -30,7 +36,11 @@ pub fn quantile(Array[Double], Double) -> Double raise SpectralError
 
 pub fn range_normalize(Spectrum) -> Spectrum raise SpectralError
 
+pub fn regular_axis(Double, Double, Int) -> Array[Double] raise SpectralError
+
 pub fn relative_rms(Array[Double], Array[Double]) -> Double raise SpectralError
+
+pub fn resample(Spectrum, Array[Double]) -> Spectrum raise SpectralError
 
 pub fn root_mean_square(Array[Double]) -> Double raise SpectralError
 
