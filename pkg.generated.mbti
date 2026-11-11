@@ -20,6 +20,8 @@ pub fn root_mean_square(Array[Double]) -> Double raise SpectralError
 
 pub fn sample_deviation(Array[Double]) -> Double raise SpectralError
 
+pub fn snip(Spectrum, half_window? : Int, decreasing? : Bool, count_transform? : Bool) -> BaselineResult raise SpectralError
+
 pub fn spectrum(Array[Double], Array[Double]) -> Spectrum raise SpectralError
 
 pub fn stable_sum(Array[Double]) -> Double raise SpectralError
