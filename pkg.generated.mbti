@@ -2,6 +2,8 @@
 package "Qjoy127/moonspectralprep"
 
 // Values
+pub fn arpls(Spectrum, options? : IterationOptions) -> BaselineResult raise SpectralError
+
 pub fn asls(Spectrum, asymmetry? : Double, options? : IterationOptions) -> BaselineResult raise SpectralError
 
 pub fn iteration_options(lambda? : Double, max_iterations? : Int, tolerance? : Double) -> IterationOptions
