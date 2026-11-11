@@ -38,6 +38,8 @@ pub fn median_absolute_deviation(Array[Double]) -> Double raise SpectralError
 
 pub fn median_filter(Spectrum, window? : Int) -> Spectrum raise SpectralError
 
+pub fn quality(Spectrum) -> QualityMetrics raise SpectralError
+
 pub fn quantile(Array[Double], Double) -> Double raise SpectralError
 
 pub fn range_normalize(Spectrum) -> Spectrum raise SpectralError
@@ -57,6 +59,10 @@ pub fn scatter_reference(Spectrum) -> ScatterModel raise SpectralError
 pub fn snip(Spectrum, half_window? : Int, decreasing? : Bool, count_transform? : Bool) -> BaselineResult raise SpectralError
 
 pub fn snv(Spectrum) -> Spectrum raise SpectralError
+
+pub fn spectral_angle(Spectrum, Spectrum) -> Double raise SpectralError
+
+pub fn spectral_correlation(Spectrum, Spectrum) -> Double raise SpectralError
 
 pub fn spectrum(Array[Double], Array[Double]) -> Spectrum raise SpectralError
 
@@ -114,6 +120,19 @@ pub fn Polynomial::coefficients(Self) -> Array[Double]
 pub fn Polynomial::degree(Self) -> Int
 pub fn Polynomial::evaluate(Self, Double, derivative? : Int) -> Double raise SpectralError
 pub fn Polynomial::scale(Self) -> Double
+
+pub(all) struct QualityMetrics {
+  samples : Int
+  minimum : Double
+  maximum : Double
+  mean : Double
+  deviation : Double
+  rms : Double
+  negative_fraction : Double
+  first_difference_mad : Double
+  curvature_rms : Double
+  uniform_axis : Bool
+}
 
 pub struct ScatterModel {
   reference : Spectrum
