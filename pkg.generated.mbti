@@ -2,6 +2,10 @@
 package "Qjoy127/moonspectralprep"
 
 // Values
+pub fn absorbance(Spectrum, percent? : Bool) -> Spectrum raise SpectralError
+
+pub fn affine_intensity(Spectrum, Double, Double) -> Spectrum raise SpectralError
+
 pub fn arpls(Spectrum, options? : IterationOptions) -> BaselineResult raise SpectralError
 
 pub fn asls(Spectrum, asymmetry? : Double, options? : IterationOptions) -> BaselineResult raise SpectralError
@@ -24,6 +28,8 @@ pub fn median_filter(Spectrum, window? : Int) -> Spectrum raise SpectralError
 
 pub fn quantile(Array[Double], Double) -> Double raise SpectralError
 
+pub fn range_normalize(Spectrum) -> Spectrum raise SpectralError
+
 pub fn relative_rms(Array[Double], Array[Double]) -> Double raise SpectralError
 
 pub fn root_mean_square(Array[Double]) -> Double raise SpectralError
@@ -32,9 +38,15 @@ pub fn sample_deviation(Array[Double]) -> Double raise SpectralError
 
 pub fn snip(Spectrum, half_window? : Int, decreasing? : Bool, count_transform? : Bool) -> BaselineResult raise SpectralError
 
+pub fn snv(Spectrum) -> Spectrum raise SpectralError
+
 pub fn spectrum(Array[Double], Array[Double]) -> Spectrum raise SpectralError
 
 pub fn stable_sum(Array[Double]) -> Double raise SpectralError
+
+pub fn transmittance(Spectrum, percent? : Bool) -> Spectrum raise SpectralError
+
+pub fn unit_vector(Spectrum) -> Spectrum raise SpectralError
 
 pub fn validate_iteration_options(IterationOptions) -> Unit raise SpectralError
 
