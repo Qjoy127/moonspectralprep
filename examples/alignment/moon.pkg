@@ -1,0 +1,5 @@
+import {
+  "Qjoy127/moonspectralprep" @prep,
+}
+
+pkgtype(kind: "executable")
