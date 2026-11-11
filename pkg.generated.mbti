@@ -40,6 +40,8 @@ pub fn median_absolute_deviation(Array[Double]) -> Double raise SpectralError
 
 pub fn median_filter(Spectrum, window? : Int) -> Spectrum raise SpectralError
 
+pub fn parse_spectrum(String) -> Spectrum raise SpectralError
+
 pub fn pipeline(Array[Step], maximum_work? : Double, require_convergence? : Bool) -> Pipeline raise SpectralError
 
 pub fn quality(Spectrum) -> QualityMetrics raise SpectralError
@@ -60,6 +62,8 @@ pub fn sample_deviation(Array[Double]) -> Double raise SpectralError
 
 pub fn scatter_batch(ScatterModel, Array[Spectrum]) -> Array[ScatterOutcome] raise SpectralError
 
+pub fn scatter_model_from_json(Json) -> ScatterModel raise SpectralError
+
 pub fn scatter_reference(Spectrum) -> ScatterModel raise SpectralError
 
 pub fn snip(Spectrum, half_window? : Int, decreasing? : Bool, count_transform? : Bool) -> BaselineResult raise SpectralError
@@ -71,6 +75,8 @@ pub fn spectral_angle(Spectrum, Spectrum) -> Double raise SpectralError
 pub fn spectral_correlation(Spectrum, Spectrum) -> Double raise SpectralError
 
 pub fn spectrum(Array[Double], Array[Double]) -> Spectrum raise SpectralError
+
+pub fn spectrum_from_json(Json) -> Spectrum raise SpectralError
 
 pub fn stable_sum(Array[Double]) -> Double raise SpectralError
 
@@ -136,6 +142,7 @@ pub(all) struct PipelineResult {
   trace : Array[StepReport]
   estimated_work : Double
 }
+pub fn PipelineResult::to_json(Self) -> Json
 
 pub struct Polynomial {
   coefficients : Array[Double]
@@ -167,6 +174,7 @@ pub struct ScatterModel {
   reference_energy : Double
 }
 pub fn ScatterModel::reference(Self) -> Spectrum raise SpectralError
+pub fn ScatterModel::to_json(Self) -> Json
 pub fn ScatterModel::transform(Self, Spectrum, axis_tolerance? : Double) -> ScatterResult raise SpectralError
 
 pub(all) enum ScatterOutcome {
@@ -188,6 +196,7 @@ pub struct Spectrum {
 pub fn Spectrum::axis(Self) -> Array[Double]
 pub fn Spectrum::length(Self) -> Int
 pub fn Spectrum::subtract_baseline(Self, Array[Double]) -> Self raise SpectralError
+pub fn Spectrum::to_json(Self) -> Json
 pub fn Spectrum::values(Self) -> Array[Double]
 pub fn Spectrum::with_values(Self, Array[Double]) -> Self raise SpectralError
 
