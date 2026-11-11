@@ -40,3 +40,7 @@ hnriiuu/moonbit_forceplate摘要有SG，但链接仓库404，不能声称其未�
 [pybaselines Whittaker](https://pybaselines.readthedocs.io/en/latest/algorithms/whittaker.html)、[SNIP](https://pybaselines.readthedocs.io/en/latest/algorithms/smooth.html)、[SciPy SG](https://docs.scipy.org/doc/scipy/reference/generated/scipy.signal.savgol_filter.html)页面实际读取。原创方程实现，非源码移植；参考许可BSD-3-Clause/MIT，后续记录精确版本与数值差分。
 
 发布前必须兑现三条workflow、严格Moon检查/四后端CI、>=1500实质production.mbt与>=20保守有效提交、中文README、精确版本新消费者。重新反查中心接口。当前有界证据未发现成熟直接替代；索引不全、私有和未索引项目不在结论内。没有声称已报名或赛事接收。
+
+## 发布前反查（2026-11-11）
+
+实现完成后重新执行 MoonCakes arpls、Whittaker、multiplicative scatter correction（各上限100），及 GitHub code arpls/Whittaker language:MoonBit（各上限100）。精确查询均返回零；该结果只约束这些关键词及当时索引，结合上文实际近邻源码检查使用，不证明不存在未索引或采用其他名称的实现。
