@@ -1,6 +1,10 @@
 // Generated using `moon info`, DON'T EDIT IT
 package "Qjoy127/moonspectralprep"
 
+import {
+  "moonbitlang/core/json",
+}
+
 // Values
 pub fn absorbance(Spectrum, percent? : Bool) -> Spectrum raise SpectralError
 
@@ -16,7 +20,7 @@ pub fn band_ratio(BandMetrics, BandMetrics, minimum_area? : Double) -> Double ra
 
 pub fn crop(Spectrum, Double, Double) -> Spectrum raise SpectralError
 
-pub fn fit_polynomial(Array[Double], Array[Double], Int) -> Polynomial raise SpectralError
+pub fn fit_polynomial(Array[Double], Array[Double], Int32) -> Polynomial raise SpectralError
 
 pub fn fit_scatter(Array[Spectrum]) -> ScatterModel raise SpectralError
 
@@ -28,17 +32,17 @@ pub fn interval_mask(Spectrum, Array[(Double, Double)]) -> Array[Bool] raise Spe
 
 pub fn is_uniform_axis(Spectrum, tolerance? : Double) -> Bool raise SpectralError
 
-pub fn iteration_options(lambda? : Double, max_iterations? : Int, tolerance? : Double) -> IterationOptions
+pub fn iteration_options(lambda? : Double, max_iterations? : Int32, tolerance? : Double) -> IterationOptions
 
-pub fn local_polynomial(Spectrum, window? : Int, degree? : Int, derivative? : Int) -> Spectrum raise SpectralError
+pub fn local_polynomial(Spectrum, window? : Int32, degree? : Int32, derivative? : Int32) -> Spectrum raise SpectralError
 
-pub fn masked_polynomial_baseline(Spectrum, Array[Bool], degree? : Int) -> BaselineResult raise SpectralError
+pub fn masked_polynomial_baseline(Spectrum, Array[Bool], degree? : Int32) -> BaselineResult raise SpectralError
 
 pub fn mean(Array[Double]) -> Double raise SpectralError
 
 pub fn median_absolute_deviation(Array[Double]) -> Double raise SpectralError
 
-pub fn median_filter(Spectrum, window? : Int) -> Spectrum raise SpectralError
+pub fn median_filter(Spectrum, window? : Int32) -> Spectrum raise SpectralError
 
 pub fn parse_spectrum(String) -> Spectrum raise SpectralError
 
@@ -50,7 +54,7 @@ pub fn quantile(Array[Double], Double) -> Double raise SpectralError
 
 pub fn range_normalize(Spectrum) -> Spectrum raise SpectralError
 
-pub fn regular_axis(Double, Double, Int) -> Array[Double] raise SpectralError
+pub fn regular_axis(Double, Double, Int32) -> Array[Double] raise SpectralError
 
 pub fn relative_rms(Array[Double], Array[Double]) -> Double raise SpectralError
 
@@ -62,11 +66,11 @@ pub fn sample_deviation(Array[Double]) -> Double raise SpectralError
 
 pub fn scatter_batch(ScatterModel, Array[Spectrum]) -> Array[ScatterOutcome] raise SpectralError
 
-pub fn scatter_model_from_json(Json) -> ScatterModel raise SpectralError
+pub fn scatter_model_from_json(@json.Json) -> ScatterModel raise SpectralError
 
 pub fn scatter_reference(Spectrum) -> ScatterModel raise SpectralError
 
-pub fn snip(Spectrum, half_window? : Int, decreasing? : Bool, count_transform? : Bool) -> BaselineResult raise SpectralError
+pub fn snip(Spectrum, half_window? : Int32, decreasing? : Bool, count_transform? : Bool) -> BaselineResult raise SpectralError
 
 pub fn snv(Spectrum) -> Spectrum raise SpectralError
 
@@ -76,7 +80,7 @@ pub fn spectral_correlation(Spectrum, Spectrum) -> Double raise SpectralError
 
 pub fn spectrum(Array[Double], Array[Double]) -> Spectrum raise SpectralError
 
-pub fn spectrum_from_json(Json) -> Spectrum raise SpectralError
+pub fn spectrum_from_json(@json.Json) -> Spectrum raise SpectralError
 
 pub fn stable_sum(Array[Double]) -> Double raise SpectralError
 
@@ -109,14 +113,14 @@ pub(all) struct BandMetrics {
   positive_centroid : Double?
   height : Double
   height_position : Double
-  sampled_points : Int
+  sampled_points : Int32
 }
 
 pub(all) struct BaselineResult {
   baseline : Array[Double]
   corrected : Array[Double]
   weights : Array[Double]
-  iterations : Int
+  iterations : Int32
   converged : Bool
   relative_change : Double
 }
@@ -124,12 +128,12 @@ pub(all) struct BaselineResult {
 pub(all) struct BatchSummary {
   mean_spectrum : Spectrum
   sample_deviations : Array[Double]
-  count : Int
+  count : Int32
 }
 
 pub(all) struct IterationOptions {
   lambda : Double
-  max_iterations : Int
+  max_iterations : Int32
   tolerance : Double
 }
 
@@ -145,7 +149,7 @@ pub(all) struct PipelineResult {
   trace : Array[StepReport]
   estimated_work : Double
 }
-pub fn PipelineResult::to_json(Self) -> Json
+pub fn PipelineResult::to_json(Self) -> @json.Json
 
 pub struct Polynomial {
   coefficients : Array[Double]
@@ -154,12 +158,12 @@ pub struct Polynomial {
 }
 pub fn Polynomial::center(Self) -> Double
 pub fn Polynomial::coefficients(Self) -> Array[Double]
-pub fn Polynomial::degree(Self) -> Int
-pub fn Polynomial::evaluate(Self, Double, derivative? : Int) -> Double raise SpectralError
+pub fn Polynomial::degree(Self) -> Int32
+pub fn Polynomial::evaluate(Self, Double, derivative? : Int32) -> Double raise SpectralError
 pub fn Polynomial::scale(Self) -> Double
 
 pub(all) struct QualityMetrics {
-  samples : Int
+  samples : Int32
   minimum : Double
   maximum : Double
   mean : Double
@@ -177,12 +181,12 @@ pub struct ScatterModel {
   reference_energy : Double
 }
 pub fn ScatterModel::reference(Self) -> Spectrum raise SpectralError
-pub fn ScatterModel::to_json(Self) -> Json
+pub fn ScatterModel::to_json(Self) -> @json.Json
 pub fn ScatterModel::transform(Self, Spectrum, axis_tolerance? : Double) -> ScatterResult raise SpectralError
 
 pub(all) enum ScatterOutcome {
-  Corrected(Int, ScatterResult)
-  Rejected(Int, String)
+  Corrected(Int32, ScatterResult)
+  Rejected(Int32, String)
 }
 
 pub(all) struct ScatterResult {
@@ -197,19 +201,19 @@ pub struct Spectrum {
   values : Array[Double]
 }
 pub fn Spectrum::axis(Self) -> Array[Double]
-pub fn Spectrum::length(Self) -> Int
+pub fn Spectrum::length(Self) -> Int32
 pub fn Spectrum::subtract_baseline(Self, Array[Double]) -> Self raise SpectralError
-pub fn Spectrum::to_json(Self) -> Json
+pub fn Spectrum::to_json(Self) -> @json.Json
 pub fn Spectrum::values(Self) -> Array[Double]
 pub fn Spectrum::with_values(Self, Array[Double]) -> Self raise SpectralError
 
 pub(all) enum Step {
   Asls(Double, IterationOptions)
   Arpls(IterationOptions)
-  Snip(Int, Bool, Bool)
-  PolynomialBaseline(Array[Bool], Int)
-  LocalPolynomial(Int, Int, Int)
-  Median(Int)
+  Snip(Int32, Bool, Bool)
+  PolynomialBaseline(Array[Bool], Int32)
+  LocalPolynomial(Int32, Int32, Int32)
+  Median(Int32)
   Snv
   UnitVector
   RangeNormalize
@@ -223,11 +227,11 @@ pub(all) enum Step {
 
 pub(all) struct StepReport {
   name : String
-  input_samples : Int
-  output_samples : Int
+  input_samples : Int32
+  output_samples : Int32
   rms_before : Double
   rms_after : Double
-  iterations : Int?
+  iterations : Int32?
   converged : Bool?
   relative_change : Double?
 }

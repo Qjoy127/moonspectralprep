@@ -34,3 +34,7 @@ arPLS 使用 1e-8 权重下限，与参考的尾部权重处理不同，故绝�
 运行 README 中的 check/test/build 和三个 examples 命令；独立对照使用 `python scripts/verify_numerics.py --target wasm-gc`，将目标改为 wasm、js、native 可分别执行。依赖版本在 scripts/requirements-oracle.txt 固定。CI 同时运行四个目标。
 
 `python scripts/check_project.py` 按根目录生产 .mbt 物理行计数，排除空行、注释、测试、示例与生成接口。提交数按 Git 历史审阅实际功能切片，不将格式调整当成新增功能。发布前检查生成接口、格式、文档链接和隐私；公开 CI 与 Release 仅以实际记录为证。
+
+## 工具链升级复验（2026-11-26）
+
+本次目标工具链：`moon 0.1.20261119`、`moonc 0.10.22+124d61d05`、`moonrun 0.1.20261119`。CI 与 README 已固定该版本。升级后接口由 `moon info` 重新生成；公开整数类型显示为 `Int32`，JSON 类型使用显式 `@json.Json` 限定。该接口更新以 `0.2.0` 发布，不覆盖 `0.1.0`。

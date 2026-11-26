@@ -1,6 +1,6 @@
 # MoonSpectralPrep
 
-纯 MoonBit 的连续实验光谱预处理库，模块 **`Qjoy127/moonspectralprep@0.1.0`**。面向需要把测量数组变成可比较、可积分数据的 Raman、红外/NIR 和仪器数据处理程序。提供带状惩罚基线、冻结的批次散射参考、物理坐标导数及可追踪处理管线。
+纯 MoonBit 的连续实验光谱预处理库，模块 **`Qjoy127/moonspectralprep@0.2.0`**。面向需要把测量数组变成可比较、可积分数据的 Raman、红外/NIR 和仪器数据处理程序。提供带状惩罚基线、冻结的批次散射参考、物理坐标导数及可追踪处理管线。
 
 ## 能完成什么
 
@@ -16,14 +16,14 @@
 
 ## 环境与安装
 
-验证固定工具链为 `moonc v0.10.15+943464bfa` / `moon 0.1.20261012`。CI 使用同版官方 SDK；不以 `latest` 的变化作为兼容性保证。库运行时只依赖 `moonbitlang/core/math` 与 `moonbitlang/core/json`，不需要 Python。
+验证固定工具链为 `moonc v0.10.22+124d61d05` / `moon 0.1.20261119`。CI 使用同版官方 SDK；0.2.0 基于 MoonBit 1.0 RC 前最新版工具链；其生成接口将公开整数类型明确化为 `Int32`，因此相较 0.1.x 属于不兼容接口更新。库运行时只依赖 `moonbitlang/core/math` 与 `moonbitlang/core/json`，不需要 Python。
 
 支持 wasm-gc、wasm、JavaScript 和 native 构建目标。JavaScript 运行需要 Node.js；native 需要系统 C 编译器。本机 Windows 的前三个目标已实测，native 在配有 C 编译器的 Linux CI 中执行；最新真实状态见 [Actions](https://github.com/Qjoy127/moonspectralprep/actions)。
 
 在已有 MoonBit 模块中安装精确版本：
 
 ```sh
-moon add Qjoy127/moonspectralprep@0.1.0
+moon add Qjoy127/moonspectralprep@0.2.0
 ```
 
 在使用库的 `moon.pkg` 中配置：
