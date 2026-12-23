@@ -19,7 +19,7 @@ pub(all) enum Step {
 
 ///|
 pub struct Pipeline {
-  steps : Array[Step]
+  priv steps : Array[Step]
   maximum_work : Double
   require_convergence : Bool
 }
@@ -58,6 +58,9 @@ pub fn pipeline(
   if maximum_work < 1.0 || maximum_work > 1000000000.0 {
     raise Budget("pipeline work budget outside [1,1e9]")
   }
+  for step in steps {
+    validate_step(step)
+  }
   let owned = steps.map(fn(step) {
     match step {
       Resample(axis) => Resample(axis.copy())
@@ -67,6 +70,69 @@ pub fn pipeline(
     }
   })
   { steps: owned, maximum_work, require_convergence, }
+}
+
+///|
+fn validate_step(step : Step) -> Unit raise SpectralError {
+  match step {
+    Asls(asymmetry, options) => {
+      validate_iteration_options(options)
+      validate_asymmetry(asymmetry)
+    }
+    Arpls(options) => validate_iteration_options(options)
+    Snip(window, _, _) =>
+      if window < 1 || window > 2048 {
+        raise Invalid("invalid SNIP window")
+      }
+    PolynomialBaseline(mask, degree) => {
+      if mask.length() > 65536 {
+        raise Budget("background mask outside budget")
+      }
+      if mask.length() < 3 || degree < 0 || degree > 8 {
+        raise Invalid("invalid background mask or degree")
+      }
+    }
+    LocalPolynomial(window, degree, order) =>
+      if window < 3 ||
+        window > 101 ||
+        window % 2 == 0 ||
+        degree < 0 ||
+        degree > 8 ||
+        degree >= window ||
+        order < 0 ||
+        order > degree {
+        raise Invalid("invalid local fit parameters")
+      }
+    Median(window) =>
+      if window < 3 || window > 101 || window % 2 == 0 {
+        raise Invalid("invalid median window")
+      }
+    Affine(scale, offset) => {
+      finite(scale, "scale")
+      finite(offset, "offset")
+    }
+    Crop(left, right) => {
+      finite(left, "left")
+      finite(right, "right")
+      if left >= right {
+        raise Invalid("crop endpoints must increase")
+      }
+    }
+    Resample(axis) => {
+      validate_values(axis, 3)
+      for index in 1..<axis.length() {
+        if axis[index] <= axis[index - 1] {
+          raise Invalid("resampling axis must increase")
+        }
+      }
+    }
+    Snv
+    | UnitVector
+    | RangeNormalize
+    | Scatter(_)
+    | Absorbance(_)
+    | Transmittance(_) => ()
+  }
 }
 
 ///|

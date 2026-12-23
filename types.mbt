@@ -7,7 +7,7 @@ pub(all) suberror SpectralError {
 
 ///|
 /// Owned arrays; construction rejects nonfinite samples and unordered axes.
-pub struct Spectrum {
+struct Spectrum {
   axis : Array[Double]
   values : Array[Double]
 }

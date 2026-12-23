@@ -17,6 +17,14 @@ fn baseline_result(
 }
 
 ///|
+fn validate_asymmetry(asymmetry : Double) -> Unit raise SpectralError {
+  finite(asymmetry, "asymmetry")
+  if asymmetry < 1.0e-5 || asymmetry > 1.0 - 1.0e-5 {
+    raise Invalid("asymmetry must lie in [1e-5,1-1e-5]")
+  }
+}
+
+///|
 /// Asymmetric least-squares. Weights in the result are those used for the
 /// returned baseline, rather than the next unsolved weight proposal.
 pub fn asls(
@@ -25,10 +33,7 @@ pub fn asls(
   options~ : IterationOptions = iteration_options(),
 ) -> BaselineResult raise SpectralError {
   validate_iteration_options(options)
-  finite(asymmetry, "asymmetry")
-  if asymmetry < 1.0e-5 || asymmetry > 1.0 - 1.0e-5 {
-    raise Invalid("asymmetry must lie in [1e-5,1-1e-5]")
-  }
+  validate_asymmetry(asymmetry)
   let y = input.values
   let mut weights = Array::make(y.length(), 1.0)
   for iteration in 1..<=options.max_iterations {

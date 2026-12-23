@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "Qjoy127/moonspectralprep"
 
 import {
@@ -47,6 +47,8 @@ pub fn median_filter(Spectrum, window? : Int32) -> Spectrum raise SpectralError
 pub fn parse_spectrum(String) -> Spectrum raise SpectralError
 
 pub fn pipeline(Array[Step], maximum_work? : Double, require_convergence? : Bool) -> Pipeline raise SpectralError
+
+pub fn pipeline_from_json(@json.Json) -> Pipeline raise SpectralError
 
 pub fn quality(Spectrum) -> QualityMetrics raise SpectralError
 
@@ -138,11 +140,12 @@ pub(all) struct IterationOptions {
 }
 
 pub struct Pipeline {
-  steps : Array[Step]
   maximum_work : Double
   require_convergence : Bool
+  // private fields
 }
 pub fn Pipeline::run(Self, Spectrum) -> PipelineResult raise SpectralError
+pub fn Pipeline::to_json(Self) -> @json.Json
 
 pub(all) struct PipelineResult {
   spectrum : Spectrum
@@ -152,9 +155,9 @@ pub(all) struct PipelineResult {
 pub fn PipelineResult::to_json(Self) -> @json.Json
 
 pub struct Polynomial {
-  coefficients : Array[Double]
   center : Double
   scale : Double
+  // private fields
 }
 pub fn Polynomial::center(Self) -> Double
 pub fn Polynomial::coefficients(Self) -> Array[Double]
@@ -178,7 +181,7 @@ pub(all) struct QualityMetrics {
 pub struct ScatterModel {
   reference : Spectrum
   reference_mean : Double
-  reference_energy : Double
+  // private fields
 }
 pub fn ScatterModel::reference(Self) -> Spectrum raise SpectralError
 pub fn ScatterModel::to_json(Self) -> @json.Json
@@ -196,10 +199,7 @@ pub(all) struct ScatterResult {
   residual_rms : Double
 }
 
-pub struct Spectrum {
-  axis : Array[Double]
-  values : Array[Double]
-}
+type Spectrum
 pub fn Spectrum::axis(Self) -> Array[Double]
 pub fn Spectrum::length(Self) -> Int32
 pub fn Spectrum::subtract_baseline(Self, Array[Double]) -> Self raise SpectralError

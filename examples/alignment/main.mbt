@@ -16,13 +16,15 @@ fn main {
       @prep.LocalPolynomial(5, 2, 1),
     ])
     let a = flow.run(batch.mean_spectrum)
-    let b = flow.run(batch.mean_spectrum)
+    let config = flow.to_json()
+    let b = @prep.pipeline_from_json(config).run(batch.mean_spectrum)
     assert_eq(@prep.relative_rms(a.spectrum.values(), b.spectrum.values()), 0.0)
     assert_true(@prep.is_uniform_axis(batch.mean_spectrum))
     println("synthetic instrument alignment; axis nm; derivative intensity/nm")
     println(
       "batch=\{batch.count}; aligned points=\{batch.mean_spectrum.length()}; derivative points=\{a.spectrum.length()}",
     )
+    println(config.stringify())
     println(a.to_json().stringify())
   } catch {
     error => {

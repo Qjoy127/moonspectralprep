@@ -20,14 +20,14 @@ pub fn arpls(
     }
     let residual_scale = root_mean_square(residual)
     let signal_scale = root_mean_square(y)
-    if residual_scale <= 1.0e-10 * (1.0 + signal_scale) {
+    if residual_scale <= 1.0e-10 * signal_scale {
       return baseline_result(y, baseline, weights, iteration, true, 0.0)
     }
     if negatives.length() < 2 {
       return baseline_result(y, baseline, weights, iteration, false, 1.0)
     }
     let deviation = sample_deviation(negatives)
-    if deviation <= 1.0e-14 * (1.0 + signal_scale) {
+    if deviation <= 1.0e-14 * signal_scale {
       return baseline_result(y, baseline, weights, iteration, false, 1.0)
     }
     let threshold = 2.0 * deviation - mean(negatives)

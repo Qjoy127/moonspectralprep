@@ -1,6 +1,6 @@
 # MoonSpectralPrep
 
-纯 MoonBit 的连续实验光谱预处理库，模块 **`Qjoy127/moonspectralprep@0.2.0`**。面向需要把测量数组变成可比较、可积分数据的 Raman、红外/NIR 和仪器数据处理程序。提供带状惩罚基线、冻结的批次散射参考、物理坐标导数及可追踪处理管线。
+纯 MoonBit 的连续实验光谱预处理库，模块 **`Qjoy127/moonspectralprep@0.3.0`**。面向需要把测量数组变成可比较、可积分数据的 Raman、红外/NIR 和仪器数据处理程序。提供带状惩罚基线、冻结的批次散射参考、物理坐标导数及可追踪处理管线。
 
 ## 能完成什么
 
@@ -16,21 +16,21 @@
 
 ## 环境与安装
 
-验证固定工具链为 `moonc v0.10.22+124d61d05` / `moon 0.1.20261119`。CI 使用同版官方 SDK；0.2.0 基于 MoonBit 1.0 RC 前最新版工具链；其生成接口将公开整数类型明确化为 `Int32`，因此相较 0.1.x 属于不兼容接口更新。库运行时只依赖 `moonbitlang/core/math` 与 `moonbitlang/core/json`，不需要 Python。
+本版本与 CI 固定使用 `moonc v1.0.0-rc3+59b6157b9`、`moon` / `moonrun 0.1.20261218` 和配套 core。库运行时只依赖 `moonbitlang/core/math` 与 `moonbitlang/core/json`，不需要 Python。0.2.x 迁移说明见 [变更记录](CHANGELOG.md)。
 
 支持 wasm-gc、wasm、JavaScript 和 native 构建目标。JavaScript 运行需要 Node.js；native 需要系统 C 编译器。本机 Windows 的前三个目标已实测，native 在配有 C 编译器的 Linux CI 中执行；最新真实状态见 [Actions](https://github.com/Qjoy127/moonspectralprep/actions)。
 
-在已有 MoonBit 模块中安装精确版本：
+在已有 MoonBit 模块中安装精确版本（本地检出可直接运行下方三个示例）：
 
 ```sh
-moon add Qjoy127/moonspectralprep@0.2.0
+moon add Qjoy127/moonspectralprep@0.3.0
 ```
 
 在使用库的 `moon.pkg` 中配置：
 
 ```text
 import { "Qjoy127/moonspectralprep" @prep }
-options(is_main: true)
+pkgtype(kind: "executable")
 ```
 
 ## 快速开始
@@ -80,13 +80,16 @@ moon run examples/alignment
 // 输入 JSON schema=1，仅包含 schema、axis、values 三个字段。
 let signal = @prep.parse_spectrum("{\"schema\":1,\"axis\":[0,1,2],\"values\":[1,3,1]}")
 let flow = @prep.pipeline([@prep.LocalPolynomial(3, 2, 0), @prep.Snv])
-let result = flow.run(signal)
+let config = flow.to_json()
+let result = @prep.pipeline_from_json(config).run(signal)
 let report_json = result.to_json().stringify()
 ```
 
 上述片段放在能够处理 `SpectralError` 的函数中。背景掩码用 `interval_mask(signal, [(left, right), ...])` 生成，再传给 `masked_polynomial_baseline`。`fit_scatter(training)` 需要完全相同的轴；`model.transform(sample)` 默认也严格比较轴。如确需坐标容差，可显式设置 `axis_tolerance`，其比较尺度为 `tolerance * (1 + abs(reference_axis))`。
 
 `scatter_batch` 为每个输入返回 `Corrected(index, result)` 或 `Rejected(index, message)`。`align_batch` 是整批成功或报错，不返回部分结果。`Pipeline::run` 默认要求基线收敛；明确传入 `require_convergence=false` 时仍保留未收敛标记，不可把该标记当作分析成功证明。
+
+`Pipeline::to_json()` 导出可重放的配置，`PipelineResult::to_json()` 仅导出结果和诊断。配置 schema 1 以 `maximum_work`、`require_convergence` 和有序 `steps` 保存策略，每步为 `[名称, 参数…]`。参数按 `Step` 构造顺序排列，迭代选项依次展开为 λ、最大迭代次数、容差，`msc` 保存模型的冻结参考。恢复时调用 `pipeline_from_json`，检查字段、参数数量、类型与取值；窗口和掩码对实际输入的适配性在运行时检查。仅接收已解析的 JSON 值，调用者需在解析外部配置前限制文本大小和嵌套。
 
 ## 数值与资源边界
 
@@ -109,7 +112,7 @@ moon test --deny-warn --target wasm-gc
 moon build --deny-warn --target wasm-gc
 ```
 
-将目标改为 `wasm`、`js` 或 `native` 可执行对应检查；native 需要 C 编译器。仓库提供 29 个测试，包含方程残差、三点解析逆、非均匀物理导数、冻结参考、失败保留、所有权、退化数据和资源边界。
+将目标改为 `wasm`、`js` 或 `native` 可执行对应检查；native 需要 C 编译器。仓库提供 38 个测试，包含方程残差、三点解析逆、非均匀物理导数、冻结参考、失败保留、所有权、配置重放、退化数据和资源边界。
 
 独立对照在 Python 3.12 虚拟环境中运行，验证依赖不会进入库运行时：
 

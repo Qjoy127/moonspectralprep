@@ -9,11 +9,25 @@ pub(all) struct BandMetrics {
 }
 
 ///|
-fn segment_moment(x0 : Double, x1 : Double, y0 : Double, y1 : Double) -> Double {
-  // Use local coordinates to avoid subtracting large squared coordinates.
+fn positive_segment(
+  x0 : Double,
+  x1 : Double,
+  y0 : Double,
+  y1 : Double,
+) -> (Double, Double) {
   let width = x1 - x0
-  let area = width * (y0 + y1) / 2.0
-  x0 * area + width * width * (y0 + 2.0 * y1) / 6.0
+  if y0 <= 0.0 && y1 <= 0.0 {
+    (0.0, x0)
+  } else if y0 < 0.0 {
+    let span = width * (y1 / (y1 - y0))
+    (span * y1 / 2.0, x1 - span / 3.0)
+  } else if y1 < 0.0 {
+    let span = width * (y0 / (y0 - y1))
+    (span * y0 / 2.0, x0 + span / 3.0)
+  } else {
+    let fraction = (y0 + 2.0 * y1) / (3.0 * (y0 + y1))
+    (width * (y0 + y1) / 2.0, x0 + width * fraction)
+  }
 }
 
 ///|
@@ -50,10 +64,9 @@ pub fn integrate_band(
         (left_value * (1.0 - fraction) + right_value * fraction)
     }
   }
-  let mut area = 0.0
-  let mut compensation = 0.0
+  let pieces : Array[Double] = []
   let mut positive_area = 0.0
-  let mut moment = 0.0
+  let mut centroid = 0.0
   let mut height = values[0]
   let mut height_position = left
   for i in 0..<axis.length() {
@@ -69,27 +82,17 @@ pub fn integrate_band(
     let y0 = values[i - 1]
     let y1 = values[i]
     let piece = (x1 - x0) * (y0 + y1) / 2.0
-    let adjusted = piece - compensation
-    let next = area + adjusted
-    compensation = next - area - adjusted
-    area = next
-    if y0 >= 0.0 && y1 >= 0.0 {
-      positive_area = positive_area + piece
-      moment = moment + segment_moment(x0, x1, y0, y1)
-    } else if y0 > 0.0 {
-      let zero = x0 + (x1 - x0) * y0 / (y0 - y1)
-      positive_area = positive_area + (zero - x0) * y0 / 2.0
-      moment = moment + segment_moment(x0, zero, y0, 0.0)
-    } else if y1 > 0.0 {
-      let zero = x0 + (x1 - x0) * -y0 / (y1 - y0)
-      positive_area = positive_area + (x1 - zero) * y1 / 2.0
-      moment = moment + segment_moment(zero, x1, 0.0, y1)
+    pieces.push(piece)
+    let (positive, position) = positive_segment(x0, x1, y0, y1)
+    if positive > 0.0 {
+      positive_area = positive_area + positive
+      centroid = centroid + (position - centroid) * (positive / positive_area)
     }
   }
-  ignore(checked_result(area, "band area"))
+  let area = compensated_sum(pieces)
   ignore(checked_result(positive_area, "positive band area"))
   let positive_centroid = if positive_area > 0.0 {
-    Some(checked_result(moment / positive_area, "band centroid"))
+    Some(checked_result(centroid, "band centroid"))
   } else {
     None
   }

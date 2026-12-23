@@ -6,7 +6,7 @@ pub(all) struct BatchSummary {
 }
 
 ///|
-/// Stable per-channel Welford statistics on an exactly common axis.
+/// Stable per-channel statistics on an exactly common axis.
 pub fn summarize_batch(
   batch : Array[Spectrum],
 ) -> BatchSummary raise SpectralError {
@@ -21,24 +21,14 @@ pub fn summarize_batch(
     require_same_axis(batch[0], input, 0.0)
   }
   let average = Array::make(n, 0.0)
-  let m2 = Array::make(n, 0.0)
-  for k in 0..<batch.length() {
-    for i in 0..<n {
-      let delta = batch[k].values[i] - average[i]
-      average[i] = average[i] + delta / (k + 1).to_double()
-      m2[i] = m2[i] + delta * (batch[k].values[i] - average[i])
-    }
-  }
+  let channel = Array::make(batch.length(), 0.0)
   let deviations = Array::make(n, 0.0)
   for i in 0..<n {
-    let variance = m2[i] / (batch.length() - 1).to_double()
-    if variance < -1.0e-20 {
-      raise Numerical("batch variance became negative")
+    for k in 0..<batch.length() {
+      channel[k] = batch[k].values[i]
     }
-    deviations[i] = checked_result(
-      (if variance < 0.0 { 0.0 } else { variance }).sqrt(),
-      "batch deviation",
-    )
+    average[i] = mean(channel)
+    deviations[i] = sample_deviation(channel)
   }
   {
     mean_spectrum: spectrum(batch[0].axis, average),
@@ -101,6 +91,13 @@ pub fn align_batch(
   }
   if axis.length() > 65536 || axis.length() * inputs.length() > 1048576 {
     raise Budget("aligned batch exceeds sample budget")
+  }
+  let mut samples = 0
+  for input in inputs {
+    samples = samples + input.length()
+    if samples > 1048576 {
+      raise Budget("alignment inputs exceed sample budget")
+    }
   }
   let output : Array[Spectrum] = []
   for input in inputs {

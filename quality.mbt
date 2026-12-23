@@ -48,8 +48,8 @@ pub fn quality(input : Spectrum) -> QualityMetrics raise SpectralError {
     deviation: sample_deviation(y),
     rms: root_mean_square(y),
     negative_fraction: negatives.to_double() / n.to_double(),
-    first_difference_mad: median_absolute_deviation(differences),
-    curvature_rms: root_mean_square(curvature),
+    first_difference_mad: difference_mad(differences),
+    curvature_rms: scaled_rms(curvature),
     uniform_axis: is_uniform_axis(input),
   }
 }
@@ -87,16 +87,7 @@ pub fn spectral_angle(
   require_same_axis(left, right, 0.0)
   let a = unit_vector(left).values
   let b = unit_vector(right).values
-  let mut cosine = 0.0
-  for i in 0..<a.length() {
-    cosine = cosine + a[i] * b[i]
-  }
-  let bounded = if cosine > 1.0 {
-    1.0
-  } else if cosine < -1.0 {
-    -1.0
-  } else {
-    cosine
-  }
-  @math.acos(bounded)
+  let difference = Array::makei(a.length(), fn(i) { a[i] - b[i] })
+  let sum = Array::makei(a.length(), fn(i) { a[i] + b[i] })
+  2.0 * @math.atan2(scaled_rms(difference), scaled_rms(sum))
 }

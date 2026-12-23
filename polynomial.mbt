@@ -1,7 +1,7 @@
 ///|
 /// Polynomial coefficients refer to t=(x-center)/scale; arrays stay private.
 pub struct Polynomial {
-  coefficients : Array[Double]
+  priv coefficients : Array[Double]
   center : Double
   scale : Double
 }

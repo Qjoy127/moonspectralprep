@@ -3,7 +3,8 @@
 pub struct ScatterModel {
   reference : Spectrum
   reference_mean : Double
-  reference_energy : Double
+  priv reference_scale : Double
+  priv scaled_energy : Double
 }
 
 ///|
@@ -41,20 +42,20 @@ pub fn scatter_reference(
   reference : Spectrum,
 ) -> ScatterModel raise SpectralError {
   let center = mean(reference.values)
+  let scale = sample_deviation(reference.values)
+  if scale <= 1.0e-14 * root_mean_square(reference.values) {
+    raise Numerical("scatter reference must be nonconstant")
+  }
   let mut energy = 0.0
   for v in reference.values {
-    let delta = v - center
+    let delta = (v - center) / scale
     energy = energy + delta * delta
-  }
-  if energy <= 0.0 ||
-    sample_deviation(reference.values) <=
-    1.0e-14 * root_mean_square(reference.values) {
-    raise Numerical("scatter reference must be nonconstant")
   }
   {
     reference: spectrum(reference.axis, reference.values),
     reference_mean: center,
-    reference_energy: checked_result(energy, "reference energy"),
+    reference_scale: scale,
+    scaled_energy: checked_result(energy, "scaled reference energy"),
   }
 }
 
@@ -75,15 +76,12 @@ pub fn fit_scatter(
     require_same_axis(training[0], item, 0.0)
   }
   let average = Array::make(n, 0.0)
-  let correction = Array::make(n, 0.0)
-  for item in training {
-    for i in 0..<n {
-      let adjusted = item.values[i] / training.length().to_double() -
-        correction[i]
-      let next = average[i] + adjusted
-      correction[i] = next - average[i] - adjusted
-      average[i] = next
+  let channel = Array::make(training.length(), 0.0)
+  for i in 0..<n {
+    for k in 0..<training.length() {
+      channel[k] = training[k].values[i]
     }
+    average[i] = mean(channel)
   }
   scatter_reference(spectrum(training[0].axis, average))
 }
@@ -108,7 +106,8 @@ pub fn ScatterModel::transform(
   let mut covariance = 0.0
   let mut correction = 0.0
   for i in 0..<input.length() {
-    let product = (self.reference.values[i] - self.reference_mean) *
+    let product = (self.reference.values[i] - self.reference_mean) /
+      self.reference_scale *
       (input.values[i] - center)
     let adjusted = product - correction
     let next = covariance + adjusted
@@ -116,7 +115,7 @@ pub fn ScatterModel::transform(
     covariance = next
   }
   let slope = checked_result(
-    covariance / self.reference_energy,
+    covariance / self.scaled_energy / self.reference_scale,
     "scatter slope",
   )
   if slope < 1.0e-12 || slope > 1.0e12 {
@@ -140,6 +139,6 @@ pub fn ScatterModel::transform(
     spectrum: spectrum(input.axis, output),
     intercept,
     slope,
-    residual_rms: root_mean_square(residual),
+    residual_rms: scaled_rms(residual),
   }
 }

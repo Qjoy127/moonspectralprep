@@ -1,4 +1,12 @@
 ///|
+fn validate_weight(weight : Double) -> Unit raise SpectralError {
+  finite(weight, "weight")
+  if weight < 1.0e-8 || weight > 1.0e8 {
+    raise Invalid("weights must lie in [1e-8,1e8]")
+  }
+}
+
+///|
 /// Solve (W + lambda D2' D2) z = W y using pentadiagonal Cholesky.
 /// The penalty is in sample-index coordinates; use a common uniform axis for
 /// physically comparable fits. Positive weights keep the system definite.
@@ -18,10 +26,7 @@ pub fn whittaker(
   let second = Array::make(n - 2, 0.0)
   let rhs = Array::make(n, 0.0)
   for i in 0..<n {
-    finite(weights[i], "weight")
-    if weights[i] < 1.0e-8 || weights[i] > 1.0e8 {
-      raise Invalid("weights must lie in [1e-8,1e8]")
-    }
+    validate_weight(weights[i])
     diagonal[i] = weights[i]
     rhs[i] = checked_result(values[i] * weights[i], "weighted sample")
   }
@@ -97,10 +102,7 @@ pub fn whittaker_objective(
   }
   let mut objective = 0.0
   for i in 0..<values.length() {
-    finite(weights[i], "weight")
-    if weights[i] <= 0.0 {
-      raise Invalid("objective weight must be positive")
-    }
+    validate_weight(weights[i])
     let residual = values[i] - baseline[i]
     objective = objective + weights[i] * residual * residual
     if i >= 2 {
