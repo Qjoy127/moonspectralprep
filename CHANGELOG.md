@@ -1,5 +1,12 @@
 # 变更记录
 
+## 0.3.1
+
+- 修复大偏置或线性背景下 AsLS / arPLS 的残差与收敛判断。Whittaker 在强惩罚、低权重时改用带状 QR 求解，常规情况仍用带状 Cholesky。
+- 修复空白谱经平滑、去弦积分后产生虚假面积比，以及精确直线经重采样、局部求导后出现假峰的问题；保留可分辨的微弱峰。
+- 修复 MSC 对常量样本的误判、SNV 和向量归一化的尺度误差，以及 SNIP 计数变换对微弱信号的影响。
+- 新增 17 项数值回归测试，公开接口保持与 0.3.0 一致。复现步骤见 [验证记录](docs/validation.md)。
+
 ## 0.3.0
 
 - 修复外部数组别名绕过光谱、拟合系数和管线所有权的问题。直接访问 `Spectrum.axis`、`Spectrum.values`、`Polynomial.coefficients` 的代码须改用同名复制方法；用 `Pipeline::to_json()` 代替直接读 `steps`，用 `pipeline_from_json` 恢复。MSC 内部能量改为缩放计算，不再公开 `reference_energy`。这些字段变化不兼容直接读取内部状态的 0.2.x 代码。

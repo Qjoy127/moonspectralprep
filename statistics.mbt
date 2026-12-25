@@ -36,6 +36,17 @@ pub fn mean(values : Array[Double]) -> Double raise SpectralError {
 }
 
 ///|
+// Keep the residual mean separate: adding it to a large center can round
+// straight back to that center and manufacture a nonzero covariance.
+fn centering_error(
+  values : Array[Double],
+  center : Double,
+) -> Double raise SpectralError {
+  compensated_sum(values.map(fn(v) { v - center })) /
+  values.length().to_double()
+}
+
+///|
 /// Sample standard deviation, using a second pass and scaled differences.
 pub fn sample_deviation(values : Array[Double]) -> Double raise SpectralError {
   validate_values(values, 2)
@@ -70,13 +81,19 @@ pub fn root_mean_square(values : Array[Double]) -> Double raise SpectralError {
 }
 
 ///|
-fn scaled_rms(values : Array[Double]) -> Double raise SpectralError {
+fn max_abs(values : Array[Double]) -> Double {
   let mut scale = 0.0
   for v in values {
     if v.abs() > scale {
       scale = v.abs()
     }
   }
+  scale
+}
+
+///|
+fn scaled_rms(values : Array[Double]) -> Double raise SpectralError {
+  let scale = max_abs(values)
   if scale == 0.0 {
     return 0.0
   }
@@ -86,6 +103,17 @@ fn scaled_rms(values : Array[Double]) -> Double raise SpectralError {
     squares = squares + r * r
   }
   checked_result(scale * (squares / values.length().to_double()).sqrt(), "rms")
+}
+
+///|
+// Measure from the nearer endpoint, preserving constants and both endpoints.
+// The input magnitude bound leaves ample headroom for the difference.
+fn linear_value(a : Double, b : Double, fraction : Double) -> Double {
+  if fraction <= 0.5 {
+    a + fraction * (b - a)
+  } else {
+    b + (1.0 - fraction) * (a - b)
+  }
 }
 
 ///|
@@ -115,7 +143,7 @@ fn interpolated_quantile(
     return sorted[lower]
   }
   let fraction = position - lower.to_double()
-  sorted[lower] * (1.0 - fraction) + sorted[lower + 1] * fraction
+  linear_value(sorted[lower], sorted[lower + 1], fraction)
 }
 
 ///|

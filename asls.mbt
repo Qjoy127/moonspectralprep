@@ -6,10 +6,12 @@ fn baseline_result(
   iterations : Int32,
   converged : Bool,
   relative_change : Double,
+  residual? : Array[Double],
 ) -> BaselineResult raise SpectralError {
-  let corrected = Array::makei(values.length(), fn(i) {
-    values[i] - baseline[i]
-  })
+  let corrected = match residual {
+    Some(r) => r
+    None => Array::makei(values.length(), fn(i) { values[i] - baseline[i] })
+  }
   for v in corrected {
     ignore(checked_result(v, "baseline correction"))
   }
@@ -37,9 +39,9 @@ pub fn asls(
   let y = input.values
   let mut weights = Array::make(y.length(), 1.0)
   for iteration in 1..<=options.max_iterations {
-    let baseline = whittaker(y, weights, options.lambda)
+    let (baseline, residual, _) = whittaker_fit(y, weights, options.lambda)
     let next = Array::makei(y.length(), fn(i) {
-      if y[i] > baseline[i] {
+      if residual[i] > 0.0 {
         asymmetry
       } else {
         1.0 - asymmetry
@@ -48,7 +50,15 @@ pub fn asls(
     let change = relative_difference(next, weights)
     let converged = change <= options.tolerance
     if converged || iteration == options.max_iterations {
-      return baseline_result(y, baseline, weights, iteration, converged, change)
+      return baseline_result(
+        y,
+        baseline,
+        weights,
+        iteration,
+        converged,
+        change,
+        residual~,
+      )
     }
     weights = next
   }

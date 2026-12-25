@@ -43,6 +43,35 @@ fn lower_segment(axis : Array[Double], x : Double) -> Int32 {
 }
 
 ///|
+// Both factors are bounded by 2e100. Multiplying first avoids prematurely
+// rounding a non-binary fraction on a collinear grid. When the product is
+// subnormal, divide the distances first to avoid underflow instead.
+fn segment_delta(dy : Double, distance : Double, span : Double) -> Double {
+  let product = dy * distance
+  if product.abs() < 2.2250738585072014e-308 {
+    dy * (distance / span)
+  } else {
+    product / span
+  }
+}
+
+///|
+// Form the distance from the nearer coordinate directly. Computing the
+// complement of a fraction close to one may erase the entire distance.
+fn segment_value(input : Spectrum, i : Int32, x : Double) -> Double {
+  let left = x - input.axis[i]
+  let right = input.axis[i + 1] - x
+  let span = input.axis[i + 1] - input.axis[i]
+  if left <= right {
+    input.values[i] +
+    segment_delta(input.values[i + 1] - input.values[i], left, span)
+  } else {
+    input.values[i + 1] +
+    segment_delta(input.values[i] - input.values[i + 1], right, span)
+  }
+}
+
+///|
 /// Linear interpolation within the measured domain; extrapolation is refused.
 pub fn interpolate(input : Spectrum, x : Double) -> Double raise SpectralError {
   finite(x, "interpolation coordinate")
@@ -50,11 +79,7 @@ pub fn interpolate(input : Spectrum, x : Double) -> Double raise SpectralError {
     raise Invalid("interpolation would extrapolate")
   }
   let i = lower_segment(input.axis, x)
-  let fraction = (x - input.axis[i]) / (input.axis[i + 1] - input.axis[i])
-  checked_result(
-    input.values[i] * (1.0 - fraction) + input.values[i + 1] * fraction,
-    "interpolation",
-  )
+  checked_result(segment_value(input, i, x), "interpolation")
 }
 
 ///|
@@ -82,11 +107,8 @@ pub fn resample(
     while segment + 2 < input.length() && input.axis[segment + 1] < axis[i] {
       segment = segment + 1
     }
-    let fraction = (axis[i] - input.axis[segment]) /
-      (input.axis[segment + 1] - input.axis[segment])
     output[i] = checked_result(
-      input.values[segment] * (1.0 - fraction) +
-      input.values[segment + 1] * fraction,
+      segment_value(input, segment, axis[i]),
       "resampling",
     )
   }

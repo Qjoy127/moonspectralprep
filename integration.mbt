@@ -59,9 +59,18 @@ pub fn integrate_band(
   values.push(right_value)
   if remove_chord {
     for i in 0..<axis.length() {
-      let fraction = (axis[i] - left) / (right - left)
-      values[i] = values[i] -
-        (left_value * (1.0 - fraction) + right_value * fraction)
+      let before = axis[i] - left
+      let after = right - axis[i]
+      // Subtract the common offset before the interpolated difference.
+      values[i] = if before <= after {
+        values[i] -
+        left_value -
+        segment_delta(right_value - left_value, before, right - left)
+      } else {
+        values[i] -
+        right_value -
+        segment_delta(left_value - right_value, after, right - left)
+      }
     }
   }
   let pieces : Array[Double] = []

@@ -21,25 +21,45 @@ pub fn affine_intensity(
 /// Standard normal variate using sample standard deviation (n-1).
 pub fn snv(input : Spectrum) -> Spectrum raise SpectralError {
   let center = mean(input.values)
-  let deviation = sample_deviation(input.values)
-  if deviation <= 1.0e-14 * root_mean_square(input.values) || deviation == 0.0 {
+  // Work in scaled residual coordinates. The mean need not be exactly
+  // representable, and the unscaled sample deviation could be subnormal.
+  let y = input.values.map(fn(v) { v - center })
+  let scale = max_abs(y)
+  if scale == 0.0 {
     raise Numerical("SNV requires nonconstant intensities")
   }
-  let y = Array::makei(input.length(), fn(i) {
-    (input.values[i] - center) / deviation
-  })
+  for i in 0..<y.length() {
+    y[i] = y[i] / scale
+  }
+  let offset = mean(y)
+  let deviation = sample_deviation(y)
+  if deviation <= 1.0e-14 * (scaled_rms(input.values) / scale) {
+    raise Numerical("SNV requires nonconstant intensities")
+  }
+  for i in 0..<y.length() {
+    y[i] = (y[i] - offset) / deviation
+  }
   spectrum(input.axis, y)
 }
 
 ///|
 /// Normalize the full vector to unit Euclidean norm, retaining sign.
 pub fn unit_vector(input : Spectrum) -> Spectrum raise SpectralError {
-  let rms = root_mean_square(input.values)
-  if rms == 0.0 {
+  // Normalize in scaled coordinates; never round the full norm back into
+  // the subnormal range before dividing by it.
+  let scale = max_abs(input.values)
+  if scale == 0.0 {
     raise Numerical("cannot normalize a zero spectrum")
   }
-  let norm = rms * input.length().to_double().sqrt()
-  let y = input.values.map(fn(v) { v / norm })
+  let y = input.values.map(fn(v) { v / scale })
+  let mut squares = 0.0
+  for v in y {
+    squares = squares + v * v
+  }
+  let norm = squares.sqrt()
+  for i in 0..<y.length() {
+    y[i] = y[i] / norm
+  }
   spectrum(input.axis, y)
 }
 

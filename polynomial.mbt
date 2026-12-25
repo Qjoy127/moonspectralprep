@@ -86,6 +86,14 @@ pub fn fit_polynomial(
   let columns = degree + 1
   let basis : Array[Array[Double]] = []
   let upper = Array::makei(columns, fn(_) { Array::make(columns, 0.0) })
+  // Subtract the part of the response already in the design space, then
+  // restore it only in its own coefficients. Keep the QR rank checks.
+  let offset = values[0]
+  let candidate = (values[n - 1] - offset) / span
+  let slope = if degree > 0 && !candidate.is_inf() { candidate } else { 0.0 }
+  let adjusted = Array::makei(n, fn(i) {
+    values[i] - offset - slope * (axis[i] - axis[0])
+  })
   let projected = Array::make(columns, 0.0)
   let normalized = axis.map(fn(x) { (x - center) / scale })
   let powers = Array::make(n, 1.0)
@@ -116,7 +124,7 @@ pub fn fit_polynomial(
     let mut response = 0.0
     for i in 0..<n {
       column[i] = column[i] / norm
-      response = response + column[i] * values[i]
+      response = response + column[i] * adjusted[i]
       powers[i] = powers[i] * normalized[i]
     }
     projected[j] = response
@@ -132,6 +140,16 @@ pub fn fit_polynomial(
     coefficients[i] = checked_result(
       rhs / upper[i][i],
       "polynomial coefficient",
+    )
+  }
+  coefficients[0] = checked_result(
+    coefficients[0] + (offset + slope * (center - axis[0])),
+    "polynomial intercept",
+  )
+  if degree > 0 {
+    coefficients[1] = checked_result(
+      coefficients[1] + slope * scale,
+      "polynomial slope",
     )
   }
   { coefficients, center, scale, }

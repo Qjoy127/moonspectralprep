@@ -46,9 +46,10 @@ pub fn scatter_reference(
   if scale <= 1.0e-14 * root_mean_square(reference.values) {
     raise Numerical("scatter reference must be nonconstant")
   }
+  let offset = centering_error(reference.values, center)
   let mut energy = 0.0
   for v in reference.values {
-    let delta = (v - center) / scale
+    let delta = (v - center - offset) / scale
     energy = energy + delta * delta
   }
   {
@@ -103,12 +104,14 @@ pub fn ScatterModel::transform(
 ) -> ScatterResult raise SpectralError {
   require_same_axis(self.reference, input, axis_tolerance)
   let center = mean(input.values)
+  let offset = centering_error(input.values, center)
+  let ref_offset = centering_error(self.reference.values, self.reference_mean)
   let mut covariance = 0.0
   let mut correction = 0.0
   for i in 0..<input.length() {
-    let product = (self.reference.values[i] - self.reference_mean) /
+    let product = (self.reference.values[i] - self.reference_mean - ref_offset) /
       self.reference_scale *
-      (input.values[i] - center)
+      (input.values[i] - center - offset)
     let adjusted = product - correction
     let next = covariance + adjusted
     correction = next - covariance - adjusted
@@ -122,18 +125,21 @@ pub fn ScatterModel::transform(
     raise Numerical("scatter slope must lie in [1e-12,1e12]")
   }
   let intercept = checked_result(
-    center - slope * self.reference_mean,
+    center - slope * self.reference_mean + (offset - slope * ref_offset),
     "scatter intercept",
   )
   let output = Array::make(input.length(), 0.0)
   let residual = Array::make(input.length(), 0.0)
   for i in 0..<input.length() {
     output[i] = checked_result(
-      (input.values[i] - intercept) / slope,
+      self.reference_mean +
+      (ref_offset + (input.values[i] - center - offset) / slope),
       "scatter correction",
     )
     residual[i] = input.values[i] -
-      (intercept + slope * self.reference.values[i])
+      center -
+      offset -
+      slope * (self.reference.values[i] - self.reference_mean - ref_offset)
   }
   {
     spectrum: spectrum(input.axis, output),
