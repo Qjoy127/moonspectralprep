@@ -45,34 +45,64 @@ pub fn integrate_band(
   if left >= right {
     raise Invalid("band endpoints must increase")
   }
-  let left_value = interpolate(input, left)
-  let right_value = interpolate(input, right)
-  let axis = [left]
-  let values = [left_value]
-  for i in 0..<input.length() {
-    if input.axis[i] > left && input.axis[i] < right {
-      axis.push(input.axis[i])
-      values.push(input.values[i])
+  if left < input.axis[0] || right > input.axis[input.length() - 1] {
+    raise Invalid("integration would extrapolate")
+  }
+  let lo = lower_segment(input.axis, left)
+  let k = lower_segment(input.axis, right)
+  let hi = if input.axis[k] == right { k } else { k + 1 }
+  // Chord removal annihilates any affine component. Remove the trend
+  // through the enclosing *measured* knots before interpolating the two
+  // clipped endpoints, so rounding a large DC level cannot invent area.
+  let local_value = fn(i : Int32) {
+    if remove_chord {
+      secant_residual(
+        input.axis[i],
+        input.values[i],
+        input.axis[lo],
+        input.values[lo],
+        input.axis[hi],
+        input.values[hi],
+      )
+    } else {
+      input.values[i]
     }
+  }
+  // The enclosing knots have zero residual. In a single segment the
+  // chord removes the entire interpolant, even for fractional endpoints.
+  let left_value = if remove_chord {
+    segment_delta(
+      local_value(lo + 1),
+      left - input.axis[lo],
+      input.axis[lo + 1] - input.axis[lo],
+    )
+  } else {
+    interpolate(input, left)
+  }
+  let right_value = if remove_chord {
+    segment_delta(
+      local_value(hi - 1),
+      input.axis[hi] - right,
+      input.axis[hi] - input.axis[hi - 1],
+    )
+  } else {
+    interpolate(input, right)
+  }
+  let axis = [left]
+  let values = [if remove_chord { 0.0 } else { left_value }]
+  for i in (lo + 1)..<hi {
+    let x = input.axis[i]
+    axis.push(x)
+    values.push(
+      if remove_chord {
+        secant_residual(x, local_value(i), left, left_value, right, right_value)
+      } else {
+        input.values[i]
+      },
+    )
   }
   axis.push(right)
-  values.push(right_value)
-  if remove_chord {
-    for i in 0..<axis.length() {
-      let before = axis[i] - left
-      let after = right - axis[i]
-      // Subtract the common offset before the interpolated difference.
-      values[i] = if before <= after {
-        values[i] -
-        left_value -
-        segment_delta(right_value - left_value, before, right - left)
-      } else {
-        values[i] -
-        right_value -
-        segment_delta(left_value - right_value, after, right - left)
-      }
-    }
-  }
+  values.push(if remove_chord { 0.0 } else { right_value })
   let pieces : Array[Double] = []
   let mut positive_area = 0.0
   let mut centroid = 0.0

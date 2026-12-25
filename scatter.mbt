@@ -106,16 +106,24 @@ pub fn ScatterModel::transform(
   let center = mean(input.values)
   let offset = centering_error(input.values, center)
   let ref_offset = centering_error(self.reference.values, self.reference_mean)
+  let mut mass = 0.0
   let mut covariance = 0.0
   let mut correction = 0.0
   for i in 0..<input.length() {
     let product = (self.reference.values[i] - self.reference_mean - ref_offset) /
       self.reference_scale *
       (input.values[i] - center - offset)
+    mass = mass + product.abs()
     let adjusted = product - correction
     let next = covariance + adjusted
     correction = next - covariance - adjusted
     covariance = next
+  }
+  // A compensated sum cannot recover the rounding lost while centering,
+  // scaling and multiplying each term. Reject unresolved cancellation
+  // *before* undoing the scale, which can turn a few ulps into a valid slope.
+  if covariance <= 16.0 * 2.220446049250313e-16 * mass {
+    raise Numerical("scatter covariance must be reliably positive")
   }
   let slope = checked_result(
     covariance / self.scaled_energy / self.reference_scale,

@@ -167,11 +167,22 @@ fn relative_difference(
   previous : Array[Double],
 ) -> Double raise SpectralError {
   let delta = Array::makei(next.length(), fn(i) { next[i] - previous[i] })
-  let denominator = root_mean_square(previous)
-  if denominator == 0.0 {
+  let scale = max_abs(previous)
+  if scale == 0.0 {
     return scaled_rms(delta)
   }
-  checked_result(scaled_rms(delta) / denominator, "relative change")
+  // The sample counts cancel. Rescale both arrays together before taking
+  // norms, including the case where either absolute RMS rounds to zero.
+  // Even the smallest nonzero Double becomes normal, and the sample
+  // bound (1e100) leaves ample headroom for the largest difference.
+  if scale < 1.0e-150 || max_abs(delta) < 1.0e-150 {
+    let denominator = scaled_rms(previous.map(fn(v) { v * 1.0e150 }))
+    for i in 0..<delta.length() {
+      delta[i] = delta[i] * 1.0e150
+    }
+    return checked_result(scaled_rms(delta) / denominator, "relative change")
+  }
+  checked_result(scaled_rms(delta) / scaled_rms(previous), "relative change")
 }
 
 ///|

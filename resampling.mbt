@@ -56,6 +56,24 @@ fn segment_delta(dy : Double, distance : Double, span : Double) -> Double {
 }
 
 ///|
+// Subtract a secant in local coordinates, without ever reconstructing
+// the two absolute intensities.
+fn secant_residual(
+  x : Double,
+  y : Double,
+  a : Double,
+  u : Double,
+  b : Double,
+  v : Double,
+) -> Double {
+  if (x - a).abs() <= (b - x).abs() {
+    y - u - segment_delta(v - u, x - a, b - a)
+  } else {
+    y - v - segment_delta(u - v, b - x, b - a)
+  }
+}
+
+///|
 // Form the distance from the nearer coordinate directly. Computing the
 // complement of a fraction close to one may erase the entire distance.
 fn segment_value(input : Spectrum, i : Int32, x : Double) -> Double {

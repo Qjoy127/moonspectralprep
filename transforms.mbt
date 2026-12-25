@@ -93,11 +93,17 @@ pub fn absorbance(
   let denominator = if percent { 100.0 } else { 1.0 }
   let y = Array::make(input.length(), 0.0)
   for i in 0..<input.length() {
-    let t = input.values[i] / denominator
-    if t <= 0.0 || t > 1.0 {
+    let t = input.values[i]
+    if t <= 0.0 || t > denominator {
       raise Invalid("transmittance outside physical interval")
     }
-    y[i] = -@math.log10(t)
+    // Do not round a tiny percent to zero. Near 100%, avoid cancellation
+    // between two logarithms by taking the logarithm of the fraction.
+    y[i] = if percent && t < 1.0 {
+      2.0 - @math.log10(t)
+    } else {
+      -@math.log10(t / denominator)
+    }
   }
   spectrum(input.axis, y)
 }
@@ -115,7 +121,11 @@ pub fn transmittance(
       raise Invalid("physical absorbance must be nonnegative")
     }
     y[i] = checked_result(
-      @math.pow(10.0, -input.values[i]) * scale,
+      if percent && input.values[i] >= 2.0 {
+        @math.pow(10.0, 2.0 - input.values[i])
+      } else {
+        @math.pow(10.0, -input.values[i]) * scale
+      },
       "transmittance",
     )
     if y[i] == 0.0 {

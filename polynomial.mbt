@@ -82,6 +82,11 @@ pub fn fit_polynomial(
     raise Numerical("polynomial axis scale vanished")
   }
   let center = axis[0] + scale
+  if degree == 0 {
+    // Subtracting and then restoring the first sample can discard a
+    // representable mean when large, opposite intensities cancel.
+    return { coefficients: [mean(values)], center, scale, }
+  }
   let n = values.length()
   let columns = degree + 1
   let basis : Array[Array[Double]] = []
@@ -90,7 +95,7 @@ pub fn fit_polynomial(
   // restore it only in its own coefficients. Keep the QR rank checks.
   let offset = values[0]
   let candidate = (values[n - 1] - offset) / span
-  let slope = if degree > 0 && !candidate.is_inf() { candidate } else { 0.0 }
+  let slope = if !candidate.is_inf() { candidate } else { 0.0 }
   let adjusted = Array::makei(n, fn(i) {
     values[i] - offset - slope * (axis[i] - axis[0])
   })
@@ -146,11 +151,9 @@ pub fn fit_polynomial(
     coefficients[0] + (offset + slope * (center - axis[0])),
     "polynomial intercept",
   )
-  if degree > 0 {
-    coefficients[1] = checked_result(
-      coefficients[1] + slope * scale,
-      "polynomial slope",
-    )
-  }
+  coefficients[1] = checked_result(
+    coefficients[1] + slope * scale,
+    "polynomial slope",
+  )
   { coefficients, center, scale, }
 }
