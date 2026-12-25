@@ -22,15 +22,34 @@ if process.returncode:
     print(process.stderr)
     sys.exit(process.returncode)
 payload = json.loads(process.stdout.strip().splitlines()[-1])
+
+
+def checked(key, expected):
+    actual = np.asarray(payload[key])
+    if actual.shape != np.shape(expected) or actual.dtype.kind not in "iuf":
+        raise AssertionError(f"{key}: expected numeric shape {np.shape(expected)}, got {actual.shape} {actual.dtype}")
+    if not np.isfinite(actual).all() or not np.isfinite(expected).all():
+        raise AssertionError(f"{key}: non-finite data")
+    return actual
+
+
+# Rebuild the fixture independently. Do not let a truncated, broadcast or
+# corrupted export silently redefine both sides of the comparison.
+x0 = np.arange(81) / 4.0
+y0 = 5.0 + 0.1*x0 + 0.02*x0**2 + 9.0*np.exp(-((x0-10.0)/0.7)**2) + 0.07*np.sin(7.0*x0)
+ref0 = 1.0 + np.sin(x0 / 3.0)
+for name, fixture in [("x", x0), ("y", y0), ("weights", 0.3 + np.arange(81) % 7 / 5.0),
+                      ("reference", ref0), ("sample", 1.8*ref0 + 0.7)]:
+    np.testing.assert_allclose(checked(name, fixture), fixture, atol=1e-14, rtol=1e-14, equal_nan=False, err_msg=name)
 x, y, w = (np.asarray(payload[key], dtype=float) for key in ("x", "y", "weights"))
 measurements = {}
 
 def compare(key, expected, atol, rtol=1e-9, selected=slice(None)):
-    actual = np.atleast_1d(payload[key])[selected]
+    actual = np.atleast_1d(checked(key, expected))[selected]
     expected = np.atleast_1d(expected)[selected]
     error = float(np.max(np.abs(actual - expected)))
     measurements[key] = {"maximum_absolute_error": error, "absolute_tolerance": atol, "relative_tolerance": rtol}
-    np.testing.assert_allclose(actual, expected, atol=atol, rtol=rtol, err_msg=key)
+    np.testing.assert_allclose(actual, expected, atol=atol, rtol=rtol, equal_nan=False, err_msg=key)
 
 # Dense general-purpose solve, independent of pentadiagonal factorization.
 difference = np.diff(np.eye(len(y)), n=2, axis=0)

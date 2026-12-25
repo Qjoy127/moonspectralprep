@@ -2,6 +2,7 @@
 /// Polynomial coefficients refer to t=(x-center)/scale; arrays stay private.
 pub struct Polynomial {
   priv coefficients : Array[Double]
+  priv exact : GridPolynomial?
   center : Double
   scale : Double
 }
@@ -40,6 +41,12 @@ pub fn Polynomial::evaluate(
   if derivative > self.degree() {
     return 0.0
   }
+  if self.degree() == 0 {
+    return self.coefficients[0]
+  }
+  if self.exact is Some(poly) {
+    return poly.differentiate(derivative).at(x)
+  }
   let t = (x - self.center) / self.scale
   let mut value = 0.0
   for offset in 0..<(self.coefficients.length() - derivative) {
@@ -66,6 +73,16 @@ pub fn fit_polynomial(
   values : Array[Double],
   degree : Int32,
 ) -> Polynomial raise SpectralError {
+  fit_checked(axis, values, degree, true)
+}
+
+///|
+fn fit_checked(
+  axis : Array[Double],
+  values : Array[Double],
+  degree : Int32,
+  certify : Bool,
+) -> Polynomial raise SpectralError {
   validate_values(values, 2)
   if axis.length() != values.length() {
     raise Invalid("polynomial lengths differ")
@@ -82,15 +99,12 @@ pub fn fit_polynomial(
     }
   }
   let span = checked_result(axis[axis.length() - 1] - axis[0], "axis span")
-  let scale = span / 2.0
-  if scale <= 0.0 {
-    raise Numerical("polynomial axis scale vanished")
-  }
+  let scale = if span / 2.0 == 0.0 { span } else { span / 2.0 }
   let center = axis[0] + scale
   if degree == 0 {
     // Subtracting and then restoring the first sample can discard a
     // representable mean when large, opposite intensities cancel.
-    return { coefficients: [mean(values)], center, scale, }
+    return { coefficients: [mean(values)], center, scale, exact: None, }
   }
   let n = values.length()
   let columns = degree + 1
@@ -140,6 +154,19 @@ pub fn fit_polynomial(
     projected[j] = response
     basis.push(column)
   }
+  // Still enforce every QR rank check. For a certified fit, expose the
+  // same polynomial from both the coefficient and evaluation APIs.
+  if certify {
+    let e = grid_exponent([..axis, center, scale])
+    if exact_projection(axis, values, degree, e) is Some(poly) {
+      return {
+        coefficients: poly.normalized(center, scale, degree),
+        center,
+        scale,
+        exact: Some(poly),
+      }
+    }
+  }
   let coefficients = Array::make(columns, 0.0)
   for reverse in 0..<columns {
     let i = columns - reverse - 1
@@ -160,5 +187,26 @@ pub fn fit_polynomial(
     coefficients[1] + slope * scale,
     "polynomial slope",
   )
-  { coefficients, center, scale, }
+  if certify {
+    let peak = max_abs(values)
+    // This threshold selects the solver, never the value or sign of a
+    // coefficient. In particular a real one-ulp asymmetry must survive.
+    if peak < 1.0e-250 ||
+      scale < 1.0e-250 ||
+      coefficients.any(fn(c) { c.abs() <= peak * 1.0e-9 }) {
+      let poly = moment_fit(
+        axis,
+        values,
+        degree,
+        grid_exponent([..axis, center, scale]),
+      )
+      return {
+        coefficients: poly.normalized(center, scale, degree),
+        center,
+        scale,
+        exact: Some(poly),
+      }
+    }
+  }
+  { coefficients, center, scale, exact: None, }
 }

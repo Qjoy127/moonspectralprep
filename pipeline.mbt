@@ -91,6 +91,16 @@ fn validate_step(step : Step) -> Unit raise SpectralError {
       if mask.length() < 3 || degree < 0 || degree > 8 {
         raise Invalid("invalid background mask or degree")
       }
+      // No possible input can supply additional selected coordinates.
+      let mut selected = 0
+      for flag in mask {
+        if flag {
+          selected = selected + 1
+        }
+      }
+      if selected < 2 || selected <= degree {
+        raise Invalid("insufficient selected background samples")
+      }
     }
     LocalPolynomial(window, degree, order) =>
       if window < 3 ||
@@ -114,6 +124,9 @@ fn validate_step(step : Step) -> Unit raise SpectralError {
     Crop(left, right) => {
       finite(left, "left")
       finite(right, "right")
+      if left.abs() > 1.0e100 || right.abs() > 1.0e100 {
+        raise Invalid("crop endpoints outside supported coordinates")
+      }
       if left >= right {
         raise Invalid("crop endpoints must increase")
       }

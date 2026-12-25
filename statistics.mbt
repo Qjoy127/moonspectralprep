@@ -1,25 +1,32 @@
 ///|
-/// Compensated sum reduces cancellation without changing sample order.
+/// Sum the binary samples before rounding; opposite large values may cancel
+/// at more than one scale, beyond what a single compensation term can hold.
 pub fn stable_sum(values : Array[Double]) -> Double raise SpectralError {
   validate_values(values, 1)
-  compensated_sum(values)
+  grid_average(values, 1)
 }
 
 ///|
-fn compensated_sum(values : Array[Double]) -> Double raise SpectralError {
-  let mut sum = 0.0
-  let mut correction = 0.0
-  for value in values {
-    let next = sum + value
-    let lost = if sum.abs() >= value.abs() {
-      sum - next + value
-    } else {
-      value - next + sum
-    }
-    correction = correction + lost
-    sum = next
+fn grid_average(
+  values : Array[Double],
+  divisor : Int32,
+) -> Double raise SpectralError {
+  let e = grid_exponent(values)
+  let mut sum = 0N
+  for v in values {
+    sum = sum + grid_integer(v, e)
   }
-  checked_result(sum + correction, "sum")
+  grid_value(sum, BigInt::from_int(divisor), e)
+}
+
+///|
+// Shared by the QA metric and the independent Whittaker objective.
+fn second_difference(
+  a : Double,
+  b : Double,
+  c : Double,
+) -> Double raise SpectralError {
+  grid_average([a, -2.0 * b, c], 1)
 }
 
 ///|
@@ -37,44 +44,31 @@ pub fn mean(values : Array[Double]) -> Double raise SpectralError {
   let first = values[0]
   for v in values {
     if v != first {
-      return compensated_sum(values) / values.length().to_double()
+      return grid_average(values, values.length())
     }
   }
   first
 }
 
 ///|
-// Keep the residual mean separate: adding it to a large center can round
-// straight back to that center and manufacture a nonzero covariance.
-fn centering_error(
-  values : Array[Double],
-  center : Double,
-) -> Double raise SpectralError {
-  compensated_sum(values.map(fn(v) { v - center })) /
-  values.length().to_double()
-}
-
-///|
-/// Sample standard deviation, using a second pass and scaled differences.
+/// Sample deviation. Normalize before the second centering step: the
+/// residual mean need not be representable in the original units.
 pub fn sample_deviation(values : Array[Double]) -> Double raise SpectralError {
   validate_values(values, 2)
   let center = mean(values)
-  let residuals = values.map(fn(value) { value - center })
-  let offset = compensated_sum(residuals) / values.length().to_double()
-  let mut scale = 0.0
-  let mut squares = 1.0
-  for value in residuals {
-    let d = (value - offset).abs()
-    if d > 0.0 {
-      if scale < d {
-        let ratio = scale / d
-        squares = 1.0 + squares * ratio * ratio
-        scale = d
-      } else {
-        let ratio = d / scale
-        squares = squares + ratio * ratio
-      }
-    }
+  let residuals = values.map(fn(v) { v - center })
+  let scale = max_abs(residuals)
+  if scale == 0.0 {
+    return 0.0
+  }
+  for i in 0..<residuals.length() {
+    residuals[i] = residuals[i] / scale
+  }
+  let offset = mean(residuals)
+  let mut squares = 0.0
+  for v in residuals {
+    let d = v - offset
+    squares = squares + d * d
   }
   checked_result(
     scale * (squares / (values.length() - 1).to_double()).sqrt(),
@@ -114,17 +108,6 @@ fn scaled_rms(values : Array[Double]) -> Double raise SpectralError {
 }
 
 ///|
-// Measure from the nearer endpoint, preserving constants and both endpoints.
-// The input magnitude bound leaves ample headroom for the difference.
-fn linear_value(a : Double, b : Double, fraction : Double) -> Double {
-  if fraction <= 0.5 {
-    a + fraction * (b - a)
-  } else {
-    b + (1.0 - fraction) * (a - b)
-  }
-}
-
-///|
 /// Linear interpolation quantile at p*(n-1), on an owned sorted copy.
 pub fn quantile(
   values : Array[Double],
@@ -142,7 +125,7 @@ pub fn quantile(
 fn interpolated_quantile(
   values : Array[Double],
   probability : Double,
-) -> Double {
+) -> Double raise SpectralError {
   let sorted = values.copy()
   sorted.sort()
   let position = probability * (sorted.length() - 1).to_double()
@@ -151,7 +134,20 @@ fn interpolated_quantile(
     return sorted[lower]
   }
   let fraction = position - lower.to_double()
-  linear_value(sorted[lower], sorted[lower + 1], fraction)
+  let a = sorted[lower]
+  let b = sorted[lower + 1]
+  if fraction == 0.0 || a == b {
+    return a
+  }
+  let e = grid_exponent([a, b])
+  let f = grid_exponent([fraction])
+  let denominator = 1N << -f
+  let weight = grid_integer(fraction, f)
+  grid_value(
+    (denominator - weight) * grid_integer(a, e) + weight * grid_integer(b, e),
+    denominator,
+    e,
+  )
 }
 
 ///|
@@ -160,13 +156,23 @@ pub fn median_absolute_deviation(
   values : Array[Double],
 ) -> Double raise SpectralError {
   validate_values(values, 1)
-  difference_mad(values)
+  let e = grid_exponent(values)
+  grid_mad(values.map(fn(v) { grid_integer(v, e) }), e)
 }
 
 ///|
-fn difference_mad(values : Array[Double]) -> Double {
-  let median = interpolated_quantile(values, 0.5)
-  interpolated_quantile(values.map(fn(v) { (v - median).abs() }), 0.5)
+// The array is scratch storage, not caller-owned samples. Sort before
+// rounding even when the samples themselves are first differences.
+fn grid_mad(data : Array[BigInt], e : Int32) -> Double raise SpectralError {
+  data.sort()
+  let hi = data.length() / 2
+  let lo = (data.length() - 1) / 2
+  let center = data[hi] + data[lo]
+  for i in 0..<data.length() {
+    data[i] = (2N * data[i] - center).abs()
+  }
+  data.sort()
+  grid_value(data[lo] + data[hi], 4N, e)
 }
 
 ///|

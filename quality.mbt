@@ -21,7 +21,8 @@ pub fn quality(input : Spectrum) -> QualityMetrics raise SpectralError {
   let mut minimum = y[0]
   let mut maximum = y[0]
   let mut negatives = 0
-  let differences = Array::make(n - 1, 0.0)
+  let e = grid_exponent(y)
+  let differences = Array::make(n - 1, 0N)
   let curvature = Array::make(n - 2, 0.0)
   for i in 0..<n {
     if y[i] < minimum {
@@ -34,10 +35,10 @@ pub fn quality(input : Spectrum) -> QualityMetrics raise SpectralError {
       negatives = negatives + 1
     }
     if i >= 1 {
-      differences[i - 1] = y[i] - y[i - 1]
+      differences[i - 1] = grid_integer(y[i], e) - grid_integer(y[i - 1], e)
     }
     if i >= 2 {
-      curvature[i - 2] = y[i] - 2.0 * y[i - 1] + y[i - 2]
+      curvature[i - 2] = second_difference(y[i], y[i - 1], y[i - 2])
     }
   }
   {
@@ -48,7 +49,7 @@ pub fn quality(input : Spectrum) -> QualityMetrics raise SpectralError {
     deviation: sample_deviation(y),
     rms: root_mean_square(y),
     negative_fraction: negatives.to_double() / n.to_double(),
-    first_difference_mad: difference_mad(differences),
+    first_difference_mad: grid_mad(differences, e),
     curvature_rms: scaled_rms(curvature),
     uniform_axis: is_uniform_axis(input),
   }

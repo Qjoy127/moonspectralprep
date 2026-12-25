@@ -36,22 +36,7 @@ pub fn local_polynomial(
     raise Invalid("derivative exceeds fitted degree")
   }
   let n = input.length()
-  let half = window / 2
-  let output = Array::make(n, 0.0)
-  for i in 0..<n {
-    let mut start = i - half
-    if start < 0 {
-      start = 0
-    }
-    if start + window > n {
-      start = n - window
-    }
-    let x = Array::makei(window, fn(k) { input.axis[start + k] })
-    let y = Array::makei(window, fn(k) { input.values[start + k] })
-    let fit = fit_polynomial(x, y, degree)
-    output[i] = fit.evaluate(input.axis[i], derivative~)
-  }
-  // Every window above must still pass QR and rank validation. Only a
+  // Every window below must still pass QR and rank validation. Only a
   // certified polynomial can replace its numerical projections. Carry it
   // across adjacent local fits to avoid differentiating rounding noise.
   let model = match input.projection {
@@ -63,6 +48,24 @@ pub fn local_polynomial(
         degree,
         grid_exponent(input.axis),
       )
+  }
+  let half = window / 2
+  let output = Array::make(n, 0.0)
+  let mut start = 0
+  // Edge positions share the same complete window. Fit each distinct
+  // window once, including when it needs exact moment arithmetic.
+  while start + window <= n {
+    let x = Array::makei(window, fn(k) { input.axis[start + k] })
+    let y = Array::makei(window, fn(k) { input.values[start + k] })
+    let fit = fit_checked(x, y, degree, model is None)
+    if model is None {
+      let left = if start == 0 { 0 } else { start + half }
+      let right = if start + window == n { n } else { start + half + 1 }
+      for i in left..<right {
+        output[i] = fit.evaluate(input.axis[i], derivative~)
+      }
+    }
+    start = start + 1
   }
   guard model is Some(poly) else { return input.with_values(output) }
   if derivative == 0 {

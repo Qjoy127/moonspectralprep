@@ -156,12 +156,20 @@ pub fn is_uniform_axis(
   if tolerance < 0.0 || tolerance > 1.0 {
     raise Invalid("spacing tolerance outside [0,1]")
   }
-  let step = (input.axis[input.length() - 1] - input.axis[0]) /
-    (input.length() - 1).to_double()
+  // Compare |intervals * gap - span| with tolerance * span. Rounding
+  // the average gap first can change both sides of this decision.
+  let e = grid_exponent(input.axis)
+  let f = grid_exponent([tolerance])
+  let count = BigInt::from_int(input.length() - 1)
+  let mut previous = grid_integer(input.axis[0], e)
+  let span = grid_integer(input.axis[input.length() - 1], e) - previous
+  let limit = span * grid_integer(tolerance, f)
   for i in 1..<input.length() {
-    if (input.axis[i] - input.axis[i - 1] - step).abs() > tolerance * step {
+    let x = grid_integer(input.axis[i], e)
+    if (count * (x - previous) - span).abs() << -f > limit {
       return false
     }
+    previous = x
   }
   true
 }

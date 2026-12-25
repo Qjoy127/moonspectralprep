@@ -3,8 +3,10 @@
 pub struct ScatterModel {
   reference : Spectrum
   reference_mean : Double
-  priv reference_scale : Double
-  priv scaled_energy : Double
+  priv exponent : Int32
+  priv total : BigInt
+  priv squares : BigInt
+  priv variance : BigInt
 }
 
 ///|
@@ -41,22 +43,27 @@ fn require_same_axis(
 pub fn scatter_reference(
   reference : Spectrum,
 ) -> ScatterModel raise SpectralError {
-  let center = mean(reference.values)
-  let scale = sample_deviation(reference.values)
-  if scale <= 1.0e-14 * root_mean_square(reference.values) {
-    raise Numerical("scatter reference must be nonconstant")
-  }
-  let offset = centering_error(reference.values, center)
-  let mut energy = 0.0
+  let exponent = grid_exponent(reference.values)
+  let n = BigInt::from_int(reference.length())
+  let mut total = 0N
+  let mut squares = 0N
   for v in reference.values {
-    let delta = (v - center - offset) / scale
-    energy = energy + delta * delta
+    let x = grid_integer(v, exponent)
+    total = total + x
+    squares = squares + x * x
+  }
+  // Compare before rounding the deviation or RMS to subnormal units.
+  let variance = n * squares - total * total
+  if variance * 10000000000000000000000000000N <= (n - 1N) * squares {
+    raise Numerical("scatter reference must be nonconstant")
   }
   {
     reference: spectrum(reference.axis, reference.values),
-    reference_mean: center,
-    reference_scale: scale,
-    scaled_energy: checked_result(energy, "scaled reference energy"),
+    reference_mean: grid_value(total, n, exponent),
+    exponent,
+    total,
+    squares,
+    variance,
   }
 }
 
@@ -103,51 +110,42 @@ pub fn ScatterModel::transform(
   axis_tolerance~ : Double = 0.0,
 ) -> ScatterResult raise SpectralError {
   require_same_axis(self.reference, input, axis_tolerance)
-  let center = mean(input.values)
-  let offset = centering_error(input.values, center)
-  let ref_offset = centering_error(self.reference.values, self.reference_mean)
-  let mut mass = 0.0
-  let mut covariance = 0.0
-  let mut correction = 0.0
+  // Center both series in integer units of their own grid. Keep the
+  // common denominator until slope, intercept and each output are rounded.
+  let e = grid_exponent(input.values)
+  let n = BigInt::from_int(input.length())
+  let mut total = 0N
+  let mut cross = 0N
   for i in 0..<input.length() {
-    let product = (self.reference.values[i] - self.reference_mean - ref_offset) /
-      self.reference_scale *
-      (input.values[i] - center - offset)
-    mass = mass + product.abs()
-    let adjusted = product - correction
-    let next = covariance + adjusted
-    correction = next - covariance - adjusted
-    covariance = next
+    let y = grid_integer(input.values[i], e)
+    total = total + y
+    cross = cross + y * grid_integer(self.reference.values[i], self.exponent)
   }
-  // A compensated sum cannot recover the rounding lost while centering,
-  // scaling and multiplying each term. Reject unresolved cancellation
-  // *before* undoing the scale, which can turn a few ulps into a valid slope.
-  if covariance <= 16.0 * 2.220446049250313e-16 * mass {
+  let covariance = n * cross - self.total * total
+  let mut mass = 0N
+  for i in 0..<input.length() {
+    let dx = n * grid_integer(self.reference.values[i], self.exponent) -
+      self.total
+    let dy = n * grid_integer(input.values[i], e) - total
+    mass = mass + (dx * dy).abs()
+  }
+  // Preserve the 16-epsilon relative cutoff for near-orthogonal inputs.
+  if covariance <= 0N || (n * covariance) << 48 <= mass {
     raise Numerical("scatter covariance must be reliably positive")
   }
-  let slope = checked_result(
-    covariance / self.scaled_energy / self.reference_scale,
-    "scatter slope",
-  )
+  let slope = grid_value(covariance, self.variance, e - self.exponent)
   if slope < 1.0e-12 || slope > 1.0e12 {
     raise Numerical("scatter slope must lie in [1e-12,1e12]")
   }
-  let intercept = checked_result(
-    center - slope * self.reference_mean + (offset - slope * ref_offset),
-    "scatter intercept",
-  )
+  let offset = total * self.squares - self.total * cross
+  let intercept = grid_value(offset, self.variance, e)
   let output = Array::make(input.length(), 0.0)
   let residual = Array::make(input.length(), 0.0)
   for i in 0..<input.length() {
-    output[i] = checked_result(
-      self.reference_mean +
-      (ref_offset + (input.values[i] - center - offset) / slope),
-      "scatter correction",
-    )
-    residual[i] = input.values[i] -
-      center -
-      offset -
-      slope * (self.reference.values[i] - self.reference_mean - ref_offset)
+    let adjusted = grid_integer(input.values[i], e) * self.variance - offset
+    let x = grid_integer(self.reference.values[i], self.exponent)
+    output[i] = grid_value(adjusted, covariance, self.exponent)
+    residual[i] = grid_value(adjusted - x * covariance, self.variance, e)
   }
   {
     spectrum: spectrum(input.axis, output),

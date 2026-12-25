@@ -37,9 +37,10 @@ pub fn asls(
   validate_iteration_options(options)
   validate_asymmetry(asymmetry)
   let y = input.values
+  let data = penalty_data(y)
   let mut weights = Array::make(y.length(), 1.0)
   for iteration in 1..<=options.max_iterations {
-    let (baseline, residual, _) = whittaker_fit(y, weights, options.lambda)
+    let (baseline, residual) = data.solve(weights, options.lambda)
     let next = Array::makei(y.length(), fn(i) {
       if residual[i] > 0.0 {
         asymmetry
@@ -50,14 +51,8 @@ pub fn asls(
     let change = relative_difference(next, weights)
     let converged = change <= options.tolerance
     if converged || iteration == options.max_iterations {
-      return baseline_result(
-        y,
-        baseline,
-        weights,
-        iteration,
-        converged,
-        change,
-        residual~,
+      return data.result(
+        baseline, residual, weights, iteration, converged, change,
       )
     }
     weights = next

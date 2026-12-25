@@ -8,11 +8,28 @@ pub fn affine_intensity(
   finite(scale, "intensity scale")
   finite(offset, "intensity offset")
   let y = Array::make(input.length(), 0.0)
-  for i in 0..<input.length() {
-    y[i] = checked_result(
-      input.values[i] * scale + offset,
-      "intensity calibration",
-    )
+  if offset == 0.0 || scale == 0.0 {
+    for i in 0..<input.length() {
+      y[i] = checked_result(
+        input.values[i] * scale + offset,
+        "intensity calibration",
+      )
+    }
+  } else {
+    // Preserve the low product bits when a large dark offset is removed.
+    let xe = grid_exponent(input.values)
+    let se = grid_exponent([scale])
+    let oe = grid_exponent([offset])
+    let e = if xe + se < oe { xe + se } else { oe }
+    let multiplier = grid_integer(scale, se) << (xe + se - e)
+    let shift = grid_integer(offset, e)
+    for i in 0..<input.length() {
+      y[i] = grid_value(
+        grid_integer(input.values[i], xe) * multiplier + shift,
+        1N,
+        e,
+      )
+    }
   }
   spectrum(input.axis, y)
 }
@@ -98,9 +115,11 @@ pub fn absorbance(
       raise Invalid("transmittance outside physical interval")
     }
     // Do not round a tiny percent to zero. Near 100%, avoid cancellation
-    // between two logarithms by taking the logarithm of the fraction.
+    // by using the exact deficit before dividing by 100.
     y[i] = if percent && t < 1.0 {
       2.0 - @math.log10(t)
+    } else if percent && t >= 50.0 {
+      -@math.ln_1p((t - 100.0) / 100.0) / @math.ln(10.0)
     } else {
       -@math.log10(t / denominator)
     }
@@ -123,6 +142,8 @@ pub fn transmittance(
     y[i] = checked_result(
       if percent && input.values[i] >= 2.0 {
         @math.pow(10.0, 2.0 - input.values[i])
+      } else if percent && input.values[i] < 0.25 {
+        100.0 + 100.0 * @math.expm1(-input.values[i] * @math.ln(10.0))
       } else {
         @math.pow(10.0, -input.values[i]) * scale
       },

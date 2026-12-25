@@ -15,58 +15,142 @@ pub fn whittaker(
   weights : Array[Double],
   lambda : Double,
 ) -> Array[Double] raise SpectralError {
-  let (baseline, _, _) = whittaker_fit(values, weights, lambda)
-  baseline
+  validate_iteration_options(iteration_options(lambda~))
+  let data = penalty_data(values)
+  let (baseline, _) = data.solve(weights, lambda)
+  baseline.map(fn(v) { v / data.multiplier })
 }
 
 ///|
-// Determine the residual before restoring the offset. Subtracting large
-// reconstructed values would lose the signal used to update the weights.
-fn whittaker_fit(
-  values : Array[Double],
+priv struct PenaltyData {
+  observed : Array[Double]
+  trend : Array[Double]
+  departure : Array[Double]
+  scale : Double
+  multiplier : Double
+}
+
+///|
+// D2 kills linear drift. Compute the departure without first rounding
+// either the slope or the trend; reuse it for every reweighting step.
+fn penalty_data(values : Array[Double]) -> PenaltyData raise SpectralError {
+  validate_values(values, 3)
+  let n = values.length()
+  let peak = max_abs(values)
+  // Power-of-two changes of units preserve the shape of subnormal signals
+  // and leave headroom for statistics on large residuals.
+  let multiplier = if peak < 1.0e-100 {
+    (1623UL << 52).reinterpret_as_double()
+  } else if peak > 1.0e80 {
+    (923UL << 52).reinterpret_as_double()
+  } else {
+    1.0
+  }
+  let observed = values.map(fn(y) { y * multiplier })
+  let trend = observed.copy()
+  let departure = Array::make(n, 0.0)
+  let e = grid_exponent(observed)
+  let span = BigInt::from_int(n - 1)
+  let first = grid_integer(observed[0], e)
+  let delta = grid_integer(observed[n - 1], e) - first
+  let mut line = first * span
+  for i in 1..<(n - 1) {
+    line = line + delta
+    let residual = grid_integer(observed[i], e) * span - line
+    trend[i] = grid_value(line, span, e)
+    departure[i] = grid_value(residual, span, e)
+  }
+  { observed, trend, departure, scale: max_abs(departure), multiplier, }
+}
+
+///|
+fn PenaltyData::solve(
+  self : PenaltyData,
   weights : Array[Double],
   lambda : Double,
-) -> (Array[Double], Array[Double], Double) raise SpectralError {
-  validate_values(values, 3)
-  validate_iteration_options(iteration_options(lambda~))
-  let n = values.length()
+) -> (Array[Double], Array[Double]) raise SpectralError {
+  let n = self.observed.length()
   if weights.length() != n {
     raise Invalid("weights length differs")
   }
-  // D2 annihilates an affine trend in sample index. Solve only for the
-  // departure from that trend, not for the (possibly huge) DC component.
-  let slope = (values[n - 1] - values[0]) / (n - 1).to_double()
-  let trend = Array::makei(n, fn(i) { values[0] + slope * i.to_double() })
-  trend[n - 1] = values[n - 1]
-  let mut scale = 0.0
   let mut min_weight = weights[0]
-  for i in 0..<n {
-    validate_weight(weights[i])
-    if weights[i] < min_weight {
-      min_weight = weights[i]
-    }
-    let delta = (values[i] - trend[i]).abs()
-    if delta > scale {
-      scale = delta
+  for w in weights {
+    validate_weight(w)
+    if w < min_weight {
+      min_weight = w
     }
   }
-  if scale == 0.0 {
-    return (values.copy(), Array::make(n, 0.0), 0.0)
+  if self.scale == 0.0 {
+    return (self.observed.copy(), Array::make(n, 0.0))
   }
-  let rhs = Array::makei(n, fn(i) { (values[i] - trend[i]) / scale })
-  // Avoid losing the data term when a large penalty dominates W. The QR
-  // path works on the square-root system rather than its normal equations.
+  if lambda <= 0.01 * min_weight {
+    // When z is nearly y, solve for (y-z)/lambda directly instead of
+    // subtracting two nearly equal values. The same band matrix applies.
+    let rhs = Array::make(n, 0.0)
+    for i in 0..<(n - 2) {
+      let d = second_difference(
+        self.observed[i],
+        self.observed[i + 1],
+        self.observed[i + 2],
+      )
+      rhs[i] = rhs[i] + d
+      rhs[i + 1] = rhs[i + 1] - 2.0 * d
+      rhs[i + 2] = rhs[i + 2] + d
+    }
+    let residual = whittaker_cholesky(rhs, weights, lambda, weighted=true)
+    let baseline = self.observed.copy()
+    for i in 0..<n {
+      residual[i] = residual[i] * lambda
+      baseline[i] = baseline[i] - residual[i]
+    }
+    return (baseline, residual)
+  }
+  let rhs = self.departure.map(fn(d) { d / self.scale })
   let result = if lambda > 1.0e6 * min_weight {
     whittaker_qr(rhs, weights, lambda)
   } else {
     whittaker_cholesky(rhs, weights, lambda)
   }
   for i in 0..<n {
-    let fit = scale * result[i]
-    result[i] = checked_result(trend[i] + fit, "restored baseline")
-    rhs[i] = checked_result(values[i] - trend[i] - fit, "baseline residual")
+    let fit = self.scale * result[i]
+    rhs[i] = checked_result(self.departure[i] - fit, "baseline residual")
+    result[i] = checked_result(
+      if rhs[i].abs() < fit.abs() {
+        self.observed[i] - rhs[i]
+      } else {
+        self.trend[i] + fit
+      },
+      "restored baseline",
+    )
   }
-  (result, rhs, scale)
+  (result, rhs)
+}
+
+///|
+fn PenaltyData::result(
+  self : PenaltyData,
+  baseline : Array[Double],
+  residual : Array[Double],
+  weights : Array[Double],
+  iterations : Int32,
+  converged : Bool,
+  relative_change : Double,
+) -> BaselineResult raise SpectralError {
+  if self.multiplier != 1.0 {
+    for i in 0..<baseline.length() {
+      baseline[i] = baseline[i] / self.multiplier
+      residual[i] = residual[i] / self.multiplier
+    }
+  }
+  baseline_result(
+    self.observed,
+    baseline,
+    weights,
+    iterations,
+    converged,
+    relative_change,
+    residual~,
+  )
 }
 
 ///|
@@ -74,6 +158,7 @@ fn whittaker_cholesky(
   rhs : Array[Double],
   weights : Array[Double],
   lambda : Double,
+  weighted~ : Bool = false,
 ) -> Array[Double] raise SpectralError {
   let n = rhs.length()
   let diagonal = Array::make(n, 0.0)
@@ -81,7 +166,9 @@ fn whittaker_cholesky(
   let second = Array::make(n - 2, 0.0)
   for i in 0..<n {
     diagonal[i] = weights[i]
-    rhs[i] = rhs[i] * weights[i]
+    if !weighted {
+      rhs[i] = rhs[i] * weights[i]
+    }
   }
   // Assemble each [1,-2,1] outer product, including short-array boundaries.
   for i in 0..<(n - 2) {
@@ -216,7 +303,11 @@ pub fn whittaker_objective(
     let residual = values[i] - baseline[i]
     objective = objective + weights[i] * residual * residual
     if i >= 2 {
-      let curvature = baseline[i] - 2.0 * baseline[i - 1] + baseline[i - 2]
+      let curvature = second_difference(
+        baseline[i],
+        baseline[i - 1],
+        baseline[i - 2],
+      )
       objective = objective + lambda * curvature * curvature
     }
   }

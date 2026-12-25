@@ -1,7 +1,7 @@
 ///|
 // Degree is bounded by eight. Represent coefficients in integer coordinates
-// with a shared positive denominator. Only use the result if the entire
-// selected input lies on this polynomial, not merely the interpolation knots.
+// with a shared positive denominator. Only an exact interpolation of all
+// selected points can be carried between derivative stages.
 priv struct GridPolynomial {
   coefficients : Array[BigInt]
   denominator : BigInt
@@ -63,6 +63,52 @@ fn exact_projection(
 }
 
 ///|
+// Evaluate even between grid knots: refine the coordinate unit as needed
+// rather than snapping a query to the scale of the training coordinates.
+fn GridPolynomial::at(
+  self : GridPolynomial,
+  x : Double,
+) -> Double raise SpectralError {
+  let power = grid_exponent([x])
+  let e = if power < self.x_exp { power } else { self.x_exp }
+  let unit = self.x_exp - e
+  let t = grid_integer(x, e)
+  let c = self.coefficients
+  let mut result = c[c.length() - 1]
+  for i in 1..<c.length() {
+    result = result * t + (c[c.length() - 1 - i] << (unit * i))
+  }
+  grid_value(result, self.denominator, self.y_exp - unit * (c.length() - 1))
+}
+
+///|
+// The normalized coefficient of t^k is p^(k)(center) * scale^k / k!.
+fn GridPolynomial::normalized(
+  self : GridPolynomial,
+  center : Double,
+  scale : Double,
+  degree : Int32,
+) -> Array[Double] raise SpectralError {
+  let x = grid_integer(center, self.x_exp)
+  let step = grid_integer(scale, self.x_exp)
+  let mut factor = 1N
+  let mut divisor = self.denominator
+  let mut poly = self
+  let coefficients = Array::make(degree + 1, 0.0)
+  for i in 0..<self.coefficients.length() {
+    coefficients[i] = grid_value(
+      evaluate_grid(poly.coefficients, x) * factor,
+      divisor,
+      self.y_exp,
+    )
+    poly = poly.differentiate(1)
+    factor = factor * step
+    divisor = divisor * BigInt::from_int(i + 1)
+  }
+  coefficients
+}
+
+///|
 /// Fit only user-selected background samples, then evaluate across all peaks.
 /// True means include. No implicit automatic peak exclusion is performed.
 pub fn masked_polynomial_baseline(
@@ -81,33 +127,10 @@ pub fn masked_polynomial_baseline(
       values.push(input.values[i])
     }
   }
-  // Validate original measurements and retain the usual rank check.
   let fit = fit_polynomial(axis, values, degree)
-  let qr = Array::make(input.length(), 0.0)
+  let baseline = Array::make(input.length(), 0.0)
   for i in 0..<input.length() {
-    qr[i] = fit.evaluate(input.axis[i])
-  }
-  let baseline = if degree == 0 {
-    qr
-  } else {
-    match exact_projection(axis, values, degree, grid_exponent(input.axis)) {
-      None => qr
-      Some(model) => {
-        for i in 0..<input.length() {
-          if selected[i] {
-            qr[i] = input.values[i]
-          } else {
-            let x = grid_integer(input.axis[i], model.x_exp)
-            qr[i] = grid_value(
-              evaluate_grid(model.coefficients, x),
-              model.denominator,
-              model.y_exp,
-            )
-          }
-        }
-        qr
-      }
-    }
+    baseline[i] = fit.evaluate(input.axis[i])
   }
   let weights = selected.map(fn(v) { if v { 1.0 } else { 0.0 } })
   baseline_result(input.values, baseline, weights, 1, true, 0.0)
@@ -138,4 +161,66 @@ pub fn interval_mask(
     }
   }
   mask
+}
+
+///|
+// An unresolved coefficient cannot be rounded to zero by tolerance: a
+// downstream normalization may amplify it. On that path only, solve the
+// small integer moment system exactly. Each leading minor is positive for
+// a full-rank Vandermonde matrix. Bareiss division is exact at every step.
+fn moment_fit(
+  axis : Array[Double],
+  values : Array[Double],
+  degree : Int32,
+  xe : Int32,
+) -> GridPolynomial raise SpectralError {
+  let ye = grid_exponent(values)
+  let moments = Array::make(2 * degree + 1, 0N)
+  let target = Array::make(degree + 1, 0N)
+  for i in 0..<axis.length() {
+    let x = grid_integer(axis[i], xe)
+    let y = grid_integer(values[i], ye)
+    let mut power = 1N
+    for j in 0..<moments.length() {
+      moments[j] = moments[j] + power
+      if j <= degree {
+        target[j] = target[j] + power * y
+      }
+      power = power * x
+    }
+  }
+  let m = Array::makei(degree + 1, fn(i) {
+    Array::makei(degree + 1, fn(j) { moments[i + j] })
+  })
+  let mut last = 1N
+  for k in 0..<degree {
+    let pivot = m[k][k]
+    if pivot <= 0N {
+      raise Numerical("singular polynomial moments")
+    }
+    for i in (k + 1)..<=degree {
+      for j in (k + 1)..<=degree {
+        m[i][j] = (pivot * m[i][j] - m[i][k] * m[k][j]) / last
+      }
+      target[i] = (pivot * target[i] - m[i][k] * target[k]) / last
+    }
+    last = pivot
+  }
+  let denominator = m[degree][degree]
+  if denominator <= 0N {
+    raise Numerical("singular polynomial moments")
+  }
+  let c = Array::make(degree + 1, 0N)
+  for r in 0..<=degree {
+    let i = degree - r
+    let mut v = target[i] * denominator
+    for j in (i + 1)..<=degree {
+      v = v - m[i][j] * c[j]
+    }
+    c[i] = v / m[i][i]
+  }
+  while c.length() > 1 && c[c.length() - 1].is_zero() {
+    ignore(c.pop())
+  }
+  { coefficients: c, denominator, x_exp: xe, y_exp: ye, }
 }
