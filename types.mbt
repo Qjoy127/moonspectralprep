@@ -8,6 +8,9 @@ pub(all) suberror SpectralError {
 ///|
 /// Owned arrays; construction rejects nonfinite samples and unordered axes.
 struct Spectrum {
+  // Only retained by successive local derivatives. Construction, decoding
+  // and replacement of measurements always start from the supplied values.
+  projection : GridPolynomial?
   axis : Array[Double]
   values : Array[Double]
 }
@@ -82,7 +85,7 @@ pub fn spectrum(
       raise Invalid("axis must be strictly increasing")
     }
   }
-  { axis: axis.copy(), values: values.copy(), }
+  { axis: axis.copy(), values: values.copy(), projection: None, }
 }
 
 ///|

@@ -16,8 +16,17 @@ pub fn regular_axis(
   if start.abs() > 1.0e100 || stop.abs() > 1.0e100 {
     raise Invalid("grid magnitude exceeds 1e100")
   }
-  let step = (stop - start) / (count - 1).to_double()
-  let result = Array::makei(count, fn(i) { start + step * i.to_double() })
+  // Round each physical coordinate once, not the pitch before multiplying.
+  let e = grid_exponent([start, stop])
+  let a = grid_integer(start, e)
+  let delta = grid_integer(stop, e) - a
+  let intervals = BigInt::from_int(count - 1)
+  let result = Array::make(count, start)
+  let mut numerator = a * intervals
+  for i in 1..<(count - 1) {
+    numerator = numerator + delta
+    result[i] = grid_value(numerator, intervals, e)
+  }
   result[count - 1] = stop
   for i in 1..<count {
     if result[i] <= result[i - 1] {
@@ -43,50 +52,31 @@ fn lower_segment(axis : Array[Double], x : Double) -> Int32 {
 }
 
 ///|
-// Both factors are bounded by 2e100. Multiplying first avoids prematurely
-// rounding a non-binary fraction on a collinear grid. When the product is
-// subnormal, divide the distances first to avoid underflow instead.
-fn segment_delta(dy : Double, distance : Double, span : Double) -> Double {
-  let product = dy * distance
-  if product.abs() < 2.2250738585072014e-308 {
-    dy * (distance / span)
-  } else {
-    product / span
-  }
-}
-
-///|
-// Subtract a secant in local coordinates, without ever reconstructing
-// the two absolute intensities.
-fn secant_residual(
+// Use the same exact endpoint arithmetic as partial-band integration.
+// Even the nearer distance can round away a small offset near a crossing.
+fn segment_value(
+  input : Spectrum,
+  i : Int32,
   x : Double,
-  y : Double,
-  a : Double,
-  u : Double,
-  b : Double,
-  v : Double,
-) -> Double {
-  if (x - a).abs() <= (b - x).abs() {
-    y - u - segment_delta(v - u, x - a, b - a)
-  } else {
-    y - v - segment_delta(u - v, b - x, b - a)
+) -> Double raise SpectralError {
+  let a = input.axis[i]
+  let b = input.axis[i + 1]
+  let u = input.values[i]
+  let v = input.values[i + 1]
+  if x == a || u == v {
+    return u
   }
-}
-
-///|
-// Form the distance from the nearer coordinate directly. Computing the
-// complement of a fraction close to one may erase the entire distance.
-fn segment_value(input : Spectrum, i : Int32, x : Double) -> Double {
-  let left = x - input.axis[i]
-  let right = input.axis[i + 1] - x
-  let span = input.axis[i + 1] - input.axis[i]
-  if left <= right {
-    input.values[i] +
-    segment_delta(input.values[i + 1] - input.values[i], left, span)
-  } else {
-    input.values[i + 1] +
-    segment_delta(input.values[i] - input.values[i + 1], right, span)
+  if x == b {
+    return v
   }
+  let xe = grid_exponent([a, b, x])
+  let ye = grid_exponent([u, v])
+  let left = grid_integer(a, xe)
+  let right = grid_integer(b, xe)
+  let t = grid_integer(x, xe)
+  let numerator = (right - t) * grid_integer(u, ye) +
+    (t - left) * grid_integer(v, ye)
+  grid_value(numerator, right - left, ye)
 }
 
 ///|
@@ -97,7 +87,7 @@ pub fn interpolate(input : Spectrum, x : Double) -> Double raise SpectralError {
     raise Invalid("interpolation would extrapolate")
   }
   let i = lower_segment(input.axis, x)
-  checked_result(segment_value(input, i, x), "interpolation")
+  segment_value(input, i, x)
 }
 
 ///|
@@ -125,10 +115,7 @@ pub fn resample(
     while segment + 2 < input.length() && input.axis[segment + 1] < axis[i] {
       segment = segment + 1
     }
-    output[i] = checked_result(
-      segment_value(input, segment, axis[i]),
-      "resampling",
-    )
+    output[i] = segment_value(input, segment, axis[i])
   }
   spectrum(axis, output)
 }

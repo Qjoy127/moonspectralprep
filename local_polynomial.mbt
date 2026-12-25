@@ -1,4 +1,22 @@
 ///|
+fn GridPolynomial::differentiate(
+  self : GridPolynomial,
+  order : Int32,
+) -> GridPolynomial {
+  let mut c = self.coefficients
+  for _ in 0..<order {
+    if c.length() == 1 {
+      c = [0N]
+      break
+    }
+    c = Array::makei(c.length() - 1, fn(i) {
+      c[i + 1] * BigInt::from_int(i + 1)
+    })
+  }
+  { ..self, coefficients: c, y_exp: self.y_exp - order * self.x_exp, }
+}
+
+///|
 /// Local polynomial smoothing and derivatives on physical coordinates.
 /// Uniform grids reproduce Savitzky-Golay mode=interp; irregular grids use
 /// an actual local fit. At edges a complete shifted window is fitted.
@@ -33,7 +51,44 @@ pub fn local_polynomial(
     let fit = fit_polynomial(x, y, degree)
     output[i] = fit.evaluate(input.axis[i], derivative~)
   }
-  spectrum(input.axis, output)
+  // Every window above must still pass QR and rank validation. Only a
+  // certified polynomial can replace its numerical projections. Carry it
+  // across adjacent local fits to avoid differentiating rounding noise.
+  let model = match input.projection {
+    Some(p) if p.coefficients.length() <= degree + 1 => input.projection
+    _ =>
+      exact_projection(
+        input.axis,
+        input.values,
+        degree,
+        grid_exponent(input.axis),
+      )
+  }
+  guard model is Some(poly) else { return input.with_values(output) }
+  if derivative == 0 {
+    return input
+  }
+  let derived = poly.differentiate(derivative)
+  if derived.coefficients.length() == 1 {
+    output.fill(
+      grid_value(derived.coefficients[0], derived.denominator, derived.y_exp),
+    )
+  } else {
+    for i in 0..<n {
+      let x = grid_integer(input.axis[i], derived.x_exp)
+      output[i] = grid_value(
+        evaluate_grid(derived.coefficients, x),
+        derived.denominator,
+        derived.y_exp,
+      )
+    }
+  }
+  let result = input.with_values(output)
+  if output.any(fn(y) { y != output[0] }) {
+    { ..result, projection: Some(derived), }
+  } else {
+    result
+  }
 }
 
 ///|

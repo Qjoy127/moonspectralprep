@@ -46,9 +46,14 @@ pub fn Polynomial::evaluate(
     let i = self.degree() - offset
     let mut factor = 1.0
     for j in 0..<derivative {
-      factor = factor * (i - j).to_double() / self.scale
+      factor = factor * (i - j).to_double()
     }
     value = value * t + self.coefficients[i] * factor
+  }
+  // Scale the complete derivative, not an isolated inverse power. The
+  // latter can overflow even for an exactly zero physical derivative.
+  for _ in 0..<derivative {
+    value = value / self.scale
   }
   checked_result(value, "polynomial evaluation")
 }

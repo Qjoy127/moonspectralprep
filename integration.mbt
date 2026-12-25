@@ -9,25 +9,52 @@ pub(all) struct BandMetrics {
 }
 
 ///|
-fn positive_segment(
-  x0 : Double,
-  x1 : Double,
-  y0 : Double,
-  y1 : Double,
-) -> (Double, Double) {
-  let width = x1 - x0
-  if y0 <= 0.0 && y1 <= 0.0 {
-    (0.0, x0)
-  } else if y0 < 0.0 {
-    let span = width * (y1 / (y1 - y0))
-    (span * y1 / 2.0, x1 - span / 3.0)
-  } else if y1 < 0.0 {
-    let span = width * (y0 / (y0 - y1))
-    (span * y0 / 2.0, x0 + span / 3.0)
-  } else {
-    let fraction = (y0 + 2.0 * y1) / (3.0 * (y0 + y1))
-    (width * (y0 + y1) / 2.0, x0 + width * fraction)
+// Accumulate twice the positive area and six times its first moment.
+// Common binary grid units cancel in the centroid, even for tiny signals.
+priv struct PositiveMoments {
+  mut weight : BigInt
+  mut moment : BigInt
+  mut shift : Int32
+}
+
+///|
+fn PositiveMoments::add(
+  self : PositiveMoments,
+  x0 : BigInt,
+  y0 : BigInt,
+  x1 : BigInt,
+  y1 : BigInt,
+) -> Unit {
+  if y0 <= 0N && y1 <= 0N {
+    return
   }
+  let dx = x1 - x0
+  if y0 >= 0N && y1 >= 0N {
+    let scaled = dx << self.shift
+    self.weight = self.weight + scaled * (y0 + y1)
+    self.moment = self.moment +
+      scaled * ((2N * x0 + x1) * y0 + (x0 + 2N * x1) * y1)
+    return
+  }
+  // The positive triangle reaches a fraction yp / den of the segment.
+  // Keep guard bits for both divisions, rather than multiplying unrelated
+  // crossing denominators together over the entire spectrum.
+  let (xp, yp, other, direction) = if y0 > 0N {
+    (x0, y0, y1, dx)
+  } else {
+    (x1, y1, y0, -dx)
+  }
+  let den = yp - other
+  let bits = 80 + 2 * den.bit_length()
+  if bits > self.shift {
+    let factor = 1N << (bits - self.shift)
+    self.weight = self.weight * factor
+    self.moment = self.moment * factor
+    self.shift = bits
+  }
+  let w = (dx * yp * yp) << self.shift
+  self.weight = self.weight + w / den
+  self.moment = self.moment + w * (3N * xp * den + direction * yp) / (den * den)
 }
 
 ///|
@@ -51,87 +78,71 @@ pub fn integrate_band(
   let lo = lower_segment(input.axis, left)
   let k = lower_segment(input.axis, right)
   let hi = if input.axis[k] == right { k } else { k + 1 }
-  // Chord removal annihilates any affine component. Remove the trend
-  // through the enclosing *measured* knots before interpolating the two
-  // clipped endpoints, so rounding a large DC level cannot invent area.
-  let local_value = fn(i : Int32) {
-    if remove_chord {
-      secant_residual(
-        input.axis[i],
-        input.values[i],
-        input.axis[lo],
-        input.values[lo],
-        input.axis[hi],
-        input.values[hi],
-      )
-    } else {
-      input.values[i]
-    }
-  }
-  // The enclosing knots have zero residual. In a single segment the
-  // chord removes the entire interpolant, even for fractional endpoints.
-  let left_value = if remove_chord {
-    segment_delta(
-      local_value(lo + 1),
-      left - input.axis[lo],
-      input.axis[lo + 1] - input.axis[lo],
-    )
-  } else {
-    interpolate(input, left)
-  }
-  let right_value = if remove_chord {
-    segment_delta(
-      local_value(hi - 1),
-      input.axis[hi] - right,
-      input.axis[hi] - input.axis[hi - 1],
-    )
-  } else {
-    interpolate(input, right)
-  }
+  // Interpolated endpoints have at most two different denominators. A
+  // common grid makes widths, interpolation, optional chord removal and
+  // signed trapezoids exact up to one final rounding of the band integral.
   let axis = [left]
-  let values = [if remove_chord { 0.0 } else { left_value }]
+  let measured = [input.values[lo]]
   for i in (lo + 1)..<hi {
-    let x = input.axis[i]
-    axis.push(x)
-    values.push(
-      if remove_chord {
-        secant_residual(x, local_value(i), left, left_value, right, right_value)
-      } else {
-        input.values[i]
-      },
-    )
+    axis.push(input.axis[i])
+    measured.push(input.values[i])
   }
   axis.push(right)
-  values.push(if remove_chord { 0.0 } else { right_value })
-  let pieces : Array[Double] = []
-  let mut positive_area = 0.0
-  let mut centroid = 0.0
-  let mut height = values[0]
-  let mut height_position = left
-  for i in 0..<axis.length() {
-    if values[i] > height {
-      height = values[i]
-      height_position = axis[i]
-    }
-    if i == 0 {
-      continue
-    }
-    let x0 = axis[i - 1]
-    let x1 = axis[i]
-    let y0 = values[i - 1]
-    let y1 = values[i]
-    let piece = (x1 - x0) * (y0 + y1) / 2.0
-    pieces.push(piece)
-    let (positive, position) = positive_segment(x0, x1, y0, y1)
-    if positive > 0.0 {
-      positive_area = positive_area + positive
-      centroid = centroid + (position - centroid) * (positive / positive_area)
+  measured.push(input.values[hi])
+  let xe = grid_exponent([..axis, input.axis[lo], input.axis[hi]])
+  let ye = grid_exponent(measured)
+  let x = fn(i : Int32) { grid_integer(input.axis[i], xe) }
+  let y = fn(i : Int32) { grid_integer(input.values[i], ye) }
+  let a = grid_integer(left, xe)
+  let b = grid_integer(right, xe)
+  let endpoint = fn(i : Int32, t : BigInt) {
+    if t == x(i) {
+      (y(i), 1N)
+    } else if t == x(i + 1) {
+      (y(i + 1), 1N)
+    } else {
+      ((x(i + 1) - t) * y(i) + (t - x(i)) * y(i + 1), x(i + 1) - x(i))
     }
   }
-  let area = compensated_sum(pieces)
-  ignore(checked_result(positive_area, "positive band area"))
+  let (ln, ld) = endpoint(lo, a)
+  let (rn, rd) = endpoint(hi - 1, b)
+  let l = ln * rd
+  let r = rn * ld
+  let common = ld * rd
+  let denom = if remove_chord { common * (b - a) } else { common }
+  let positive : PositiveMoments = { weight: 0N, moment: 0N, shift: 0, }
+  let mut previous_x = a
+  let mut previous_y = if remove_chord { 0N } else { l }
+  let mut peak = previous_y
+  let mut height_position = left
+  let mut integral = 0N
+  for i in 1..<axis.length() {
+    let last = i == axis.length() - 1
+    let xi = if last { b } else { x(lo + i) }
+    let raw = if last { r } else { y(lo + i) * common }
+    let yi = if remove_chord {
+      (raw - l) * (b - a) - (r - l) * (xi - a)
+    } else {
+      raw
+    }
+    integral = integral + (xi - previous_x) * (previous_y + yi)
+    positive.add(previous_x, previous_y, xi, yi)
+    if yi > peak {
+      peak = yi
+      height_position = axis[i]
+    }
+    previous_x = xi
+    previous_y = yi
+  }
+  let area = grid_value(integral, denom, xe + ye - 1)
+  let height = grid_value(peak, denom, ye)
+  let positive_area = grid_value(
+    positive.weight,
+    denom,
+    xe + ye - 1 - positive.shift,
+  )
   let positive_centroid = if positive_area > 0.0 {
-    Some(checked_result(centroid, "band centroid"))
+    Some(grid_value(positive.moment, 3N * positive.weight, xe))
   } else {
     None
   }

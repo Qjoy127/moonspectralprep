@@ -32,7 +32,15 @@ fn checked_result(x : Double, label : String) -> Double raise SpectralError {
 
 ///|
 pub fn mean(values : Array[Double]) -> Double raise SpectralError {
-  stable_sum(values) / values.length().to_double()
+  validate_values(values, 1)
+  // Even a correctly rounded sum divided by n can be one ulp off.
+  let first = values[0]
+  for v in values {
+    if v != first {
+      return compensated_sum(values) / values.length().to_double()
+    }
+  }
+  first
 }
 
 ///|

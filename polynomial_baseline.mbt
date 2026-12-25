@@ -1,57 +1,65 @@
 ///|
-// A polynomial in the model space has zero projection residual. A rounded
-// QR evaluation can still leave a few ulps for SNV to amplify. Try an
-// independent Newton representation on spaced knots, but only accept it
-// if it reproduces *every* selected observation exactly. No threshold is
-// applied to the measured residuals, including peaks outside the mask.
-fn verified_background(
-  input : Spectrum,
-  selected : Array[Bool],
+// Degree is bounded by eight. Represent coefficients in integer coordinates
+// with a shared positive denominator. Only use the result if the entire
+// selected input lies on this polynomial, not merely the interpolation knots.
+priv struct GridPolynomial {
+  coefficients : Array[BigInt]
+  denominator : BigInt
+  x_exp : Int32
+  y_exp : Int32
+}
+
+///|
+fn evaluate_grid(c : Array[BigInt], x : BigInt) -> BigInt {
+  let mut value = c[c.length() - 1]
+  for i in 1..<c.length() {
+    value = value * x + c[c.length() - 1 - i]
+  }
+  value
+}
+
+///|
+fn exact_projection(
   axis : Array[Double],
   values : Array[Double],
   degree : Int32,
-  qr : Array[Double],
-) -> Array[Double] {
-  let last = axis.length() - 1
-  // Work in units of the finest selected spacing. This keeps integer
-  // channel coordinates exact even when the physical step is 3 or 7,
-  // whose reciprocals cannot be represented by a binary float.
-  let mut unit = axis[1] - axis[0]
-  for j in 2..<axis.length() {
-    if axis[j] - axis[j - 1] < unit {
-      unit = axis[j] - axis[j - 1]
+  x_exp : Int32,
+) -> GridPolynomial? {
+  let y_exp = grid_exponent(values)
+  let c = Array::make(degree + 1, 0N)
+  c[0] = grid_integer(values[0], y_exp)
+  let mut denom = 1N
+  // A Newton update adds a multiple of the product of previous factors.
+  // Build the product only on a mismatch, never for a noisy full spectrum.
+  for i in 1..<axis.length() {
+    let x = grid_integer(axis[i], x_exp)
+    let residual = grid_integer(values[i], y_exp) * denom - evaluate_grid(c, x)
+    if residual.is_zero() {
+      continue
     }
+    if i > degree {
+      return None
+    }
+    let basis = Array::make(i + 1, 0N)
+    basis[0] = 1N
+    for j in 0..<i {
+      let knot = grid_integer(axis[j], x_exp)
+      for k in 0..<(j + 1) {
+        let t = j + 1 - k
+        basis[t] = basis[t - 1] - knot * basis[t]
+      }
+      basis[0] = -knot * basis[0]
+    }
+    let weight = evaluate_grid(basis, x)
+    for j in 0..<=i {
+      c[j] = c[j] * weight + residual * basis[j]
+    }
+    denom = denom * weight
   }
-  let knots = Array::makei(degree + 1, fn(j) {
-    (axis[j * last / degree] - axis[0]) / unit
-  })
-  let diff = Array::makei(degree + 1, fn(j) { values[j * last / degree] })
-  for order in 1..<(degree + 1) {
-    for k in 0..<(degree + 1 - order) {
-      let j = degree - k
-      diff[j] = (diff[j] - diff[j - 1]) / (knots[j] - knots[j - order])
-    }
+  while c.length() > 1 && c[c.length() - 1].is_zero() {
+    ignore(c.pop())
   }
-  let magnitude = max_abs(values)
-  let candidate = Array::make(input.length(), 0.0)
-  for i in 0..<input.length() {
-    let x = (input.axis[i] - axis[0]) / unit
-    let mut v = diff[degree]
-    for k in 0..<degree {
-      let j = degree - k - 1
-      v = diff[j] + (x - knots[j]) * v
-    }
-    // Reject ill-conditioned interpolation or extrapolation, even if all
-    // the knots match. The checked least-squares fit is always available.
-    if v.is_nan() ||
-      v.is_inf() ||
-      (selected[i] && v != input.values[i]) ||
-      (v - qr[i]).abs() > 1.0e-10 * (magnitude + qr[i].abs()) {
-      return qr
-    }
-    candidate[i] = v
-  }
-  candidate
+  Some({ coefficients: c, denominator: denom, x_exp, y_exp, })
 }
 
 ///|
@@ -82,7 +90,24 @@ pub fn masked_polynomial_baseline(
   let baseline = if degree == 0 {
     qr
   } else {
-    verified_background(input, selected, axis, values, degree, qr)
+    match exact_projection(axis, values, degree, grid_exponent(input.axis)) {
+      None => qr
+      Some(model) => {
+        for i in 0..<input.length() {
+          if selected[i] {
+            qr[i] = input.values[i]
+          } else {
+            let x = grid_integer(input.axis[i], model.x_exp)
+            qr[i] = grid_value(
+              evaluate_grid(model.coefficients, x),
+              model.denominator,
+              model.y_exp,
+            )
+          }
+        }
+        qr
+      }
+    }
   }
   let weights = selected.map(fn(v) { if v { 1.0 } else { 0.0 } })
   baseline_result(input.values, baseline, weights, 1, true, 0.0)
