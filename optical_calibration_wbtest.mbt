@@ -52,6 +52,50 @@ test "split decimal attenuation preserves one-ulp peaks and rejects a blank" {
 }
 
 ///|
+test "split attenuation across a reversed detector offset preserves signed one-ulp areas" {
+  let axis = regular_axis(0.0, 4.0, 5)
+  let blank = [2.5, 7.5, 2.5, 5.0, 2.5]
+  let direct = pipeline([
+    Absorbance(true),
+    Affine(1.0, 1.0),
+    Transmittance(true),
+  ])
+  // The temporary offset hides the entire spectrum at Double precision.
+  let split = pipeline([
+    Absorbance(true),
+    Affine(1.0, 0.5),
+    Transmittance(true),
+    Affine(1.0, 1.0e30),
+    Affine(1.0, -1.0e30),
+    Absorbance(true),
+    Affine(1.0, 0.5),
+    Transmittance(true),
+  ])
+  let replay = pipeline_from_json(@json.parse(split.to_json().stringify()))
+  let ulp = 1.4210854715202004e-14
+  for delta in [-ulp, 0.0, ulp] {
+    let s = spectrum(axis, [25.0, 75.0 + delta, 25.0, 50.0, 25.0])
+    for p in [direct, split, replay] {
+      let t = p.run(s).spectrum
+      let r = t.subtract_baseline(blank)
+      assert_eq(r.values(), [0.0, delta / 10.0, 0.0, 0.0, 0.0])
+      assert_eq(
+        integrate_band(r, 0.0, 2.0, remove_chord=true).area,
+        delta / 10.0,
+      )
+      assert_eq(integrate_band(r, 2.0, 4.0, remove_chord=true).area, 0.0)
+      if delta == 0.0 {
+        assert_eq(t.values(), blank)
+        expect_degenerate(r, [UnitVector])
+        expect_degenerate(r, [RangeNormalize])
+      } else {
+        assert_eq(unit_vector(r).values(), [0.0, delta / ulp, 0.0, 0.0, 0.0])
+      }
+    }
+  }
+}
+
+///|
 test "affine composition survives optical round trips and channel selection" {
   let x = regular_axis(0.0, 4.0, 5)
   let y = [0.125, 0.75, 0.25, 0.5, 0.25]
