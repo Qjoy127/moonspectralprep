@@ -1915,3 +1915,34 @@ test "distant determinants cannot round away a real derivative or area on a larg
     }
   }
 }
+
+///|
+test "a shifted fit cannot mix exact knots with rounded coefficients on either edge" {
+  for
+    (w, d, n, seed, lo) in [
+      (13, 4, 18, 4, 0),
+      (13, 4, 27, 2, 20),
+      (15, 6, 16, 2, 8),
+      (15, 6, 29, 4, 21),
+    ] {
+    let x = Array::makei(n, i => {
+      i.to_double() + 0.01 * ((i * i + seed * i) % 13).to_double()
+    })
+    let y = Array::makei(n, i => ((i * 7 + seed) % 5).to_double())
+    let input = spectrum(x, y)
+    let steps = [
+      LocalPolynomial(w, d, 0),
+      Crop(x[lo], x[lo + w / 2]),
+      LocalPolynomial(d + 1, d, d),
+    ]
+    let raw = pipeline(steps).run(input).spectrum.values()
+    assert_true(raw.all(v => v == raw[0]))
+    steps.push(RangeNormalize)
+    expect_degenerate(input, steps)
+    // One more sample draws from a different fit. Never merge it by tolerance.
+    let left = if lo == 0 { 0 } else { lo - 1 }
+    steps[1] = Crop(x[left], x[left + w / 2 + 1])
+    let varied = pipeline(steps).run(input).spectrum.values()
+    assert_true(varied.contains(0.0) && varied.contains(1.0))
+  }
+}

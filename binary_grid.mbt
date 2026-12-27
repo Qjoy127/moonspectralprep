@@ -345,6 +345,37 @@ fn Spectrum::retain_predictions(
     values[i] = v / g
     denominators[i] = p.denominator / g
   }
+  // A shifted window evaluates one polynomial at several knots. Some
+  // numerators cancel more factors than others. Admit the reduced group
+  // as a whole, otherwise a mix of exact and coefficient-rounded points
+  // is no longer a polynomial. A common denominator within a single fit
+  // divides the original fit denominator. Lines are reserved separately.
+  let mut lo = 0
+  while lo < n {
+    guard points[lo] is Some(p) && p.coefficients.length() > 2 else {
+      lo += 1
+      continue
+    }
+    let mut hi = lo + 1
+    let mut d = denominators[lo]
+    while hi < n &&
+          points[hi] is Some(q) &&
+          q.denominator == p.denominator &&
+          same_projection(p, q) {
+      let b = denominators[hi]
+      if d != b {
+        d = d / grid_gcd(d, b) * b
+      }
+      hi += 1
+    }
+    for i in lo..<hi {
+      if denominators[i] != d {
+        values[i] = values[i] * (d / denominators[i])
+        denominators[i] = d
+      }
+    }
+    lo = hi
+  }
   self.retain_fractions(values, denominators, unit, predictions=points)
 }
 
