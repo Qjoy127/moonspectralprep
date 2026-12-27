@@ -121,16 +121,7 @@ fn validate_step(step : Step) -> Unit raise SpectralError {
       finite(scale, "scale")
       finite(offset, "offset")
     }
-    Crop(left, right) => {
-      finite(left, "left")
-      finite(right, "right")
-      if left.abs() > 1.0e100 || right.abs() > 1.0e100 {
-        raise Invalid("crop endpoints outside supported coordinates")
-      }
-      if left >= right {
-        raise Invalid("crop endpoints must increase")
-      }
-    }
+    Crop(left, right) => validate_crop_bounds(left, right)
     Resample(axis) => {
       validate_values(axis, 3)
       for index in 1..<axis.length() {
@@ -214,32 +205,38 @@ fn estimate_work(step : Step, count : Int32) -> Double raise SpectralError {
 }
 
 ///|
+fn Spectrum::apply_correction(
+  self : Spectrum,
+  correction : (BaselineResult, SampleGrid?),
+  background? : (Array[Bool], Int32),
+) -> (Spectrum, BaselineResult?) raise SpectralError {
+  let (fit, grid) = correction
+  let result = self.with_values(fit.corrected)
+  // The public residuals can all underflow while the exact correction
+  // still carries a peak. Do not discard that grid between steps.
+  let corrected = { ..result, precise: grid, }
+  if result.values.all(fn(v) { v == result.values[0] }) {
+    (corrected, Some(fit))
+  } else {
+    (corrected.after_optical_background(self, background?), Some(fit))
+  }
+}
+
+///|
 fn apply_step(
   step : Step,
   input : Spectrum,
 ) -> (Spectrum, BaselineResult?) raise SpectralError {
   match step {
-    Asls(p, options) => {
-      let fit = asls(input, asymmetry=p, options~)
-      (input.with_values(fit.corrected), Some(fit))
-    }
-    Arpls(options) => {
-      let fit = arpls(input, options~)
-      (input.with_values(fit.corrected), Some(fit))
-    }
-    Snip(window, decreasing, transformed) => {
-      let fit = snip(
-        input,
-        half_window=window,
-        decreasing~,
-        count_transform=transformed,
+    Asls(p, options) => input.apply_correction(asls_fit(input, p, options))
+    Arpls(options) => input.apply_correction(arpls_fit(input, options))
+    Snip(window, decreasing, transformed) =>
+      input.apply_correction(snip_fit(input, window, decreasing, transformed))
+    PolynomialBaseline(mask, degree) =>
+      input.apply_correction(
+        masked_fit(input, mask, degree),
+        background=(mask, degree),
       )
-      (input.with_values(fit.corrected), Some(fit))
-    }
-    PolynomialBaseline(mask, degree) => {
-      let fit = masked_polynomial_baseline(input, mask, degree~)
-      (input.with_values(fit.corrected), Some(fit))
-    }
     LocalPolynomial(window, degree, order) =>
       (local_polynomial(input, window~, degree~, derivative=order), None)
     Median(window) => (median_filter(input, window~), None)

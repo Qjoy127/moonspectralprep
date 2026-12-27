@@ -34,15 +34,26 @@ pub fn asls(
   asymmetry~ : Double = 0.01,
   options~ : IterationOptions = iteration_options(),
 ) -> BaselineResult raise SpectralError {
+  let (fit, _) = asls_fit(input, asymmetry, options)
+  fit
+}
+
+///|
+fn asls_fit(
+  input : Spectrum,
+  asymmetry : Double,
+  options : IterationOptions,
+) -> (BaselineResult, SampleGrid?) raise SpectralError {
   validate_iteration_options(options)
   validate_asymmetry(asymmetry)
   let y = input.values
-  let data = penalty_data(y)
+  let data = penalty_data(y, precise=input.sample_grid())
   let mut weights = Array::make(y.length(), 1.0)
   for iteration in 1..<=options.max_iterations {
-    let (baseline, residual) = data.solve(weights, options.lambda)
+    let (baseline, residual) = data.iteration_fit(weights, options.lambda)
     let next = Array::makei(y.length(), fn(i) {
-      if residual[i] > 0.0 {
+      if residual[i] > 0.0 ||
+        (residual[i] == 0.0 && !data.signs.is_empty() && data.signs[i] > 0) {
         asymmetry
       } else {
         1.0 - asymmetry
@@ -70,8 +81,20 @@ pub fn Spectrum::subtract_baseline(
   if baseline.length() != self.length() {
     raise Invalid("baseline length differs")
   }
+  // A constant curve is exactly a calibration, including the identity.
+  // For arbitrary measured curves subtract on the same response grid as
+  // interpolation, before rounding the residual for public consumption.
+  if baseline.all(fn(v) { v == baseline[0] }) {
+    return affine_intensity(self, 1.0, -baseline[0])
+  }
+  let g = self.sample_grid()
+  let b = grid_exponent(baseline)
+  let e = if b < g.exponent { b } else { g.exponent }
   let values = Array::makei(self.length(), fn(i) {
-    self.values[i] - baseline[i]
+    (g.values[i] << (g.exponent - e)) - grid_integer(baseline[i], e) * g.divisor
   })
-  spectrum(self.axis, values)
+  let y = values.map(v => grid_value(v, g.divisor, e))
+  let grid = { values, divisor: g.divisor, exponent: e, }
+  let result = { ..spectrum(self.axis, y), precise: Some(grid), }
+  result.after_measured_baseline(self, baseline)
 }

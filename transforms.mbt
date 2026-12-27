@@ -1,4 +1,61 @@
 ///|
+// An affine operation on intensities also acts on every certified straight
+// interval. Apply (value * factor * 2^fe + shift * 2^se) / divisor without
+// fitting a new line through already rounded values. For arbitrary samples
+// the exact same map acts on the whole response grid.
+fn Spectrum::map_sections(
+  self : Spectrum,
+  factor : BigInt,
+  fe : Int32,
+  shift : BigInt,
+  se : Int32,
+  divisor : BigInt,
+) -> Spectrum raise SpectralError {
+  let raw = self.sample_grid()
+  let product = raw.exponent + fe
+  let e = if shift.is_zero() || product < se { product } else { se }
+  let offset = if shift.is_zero() {
+    0N
+  } else {
+    (shift * raw.divisor) << (se - e)
+  }
+  let multiplier = factor << (product - e)
+  let grid : SampleGrid = {
+    values: raw.values.map(fn(v) { v * multiplier + offset }),
+    exponent: e,
+    divisor: divisor * raw.divisor,
+  }
+  // Validate only the final rounded samples, not a provisional map of
+  // self.values: rounding before a gain and offset can cross the limit.
+  let y = grid.values.map(v => grid_value(v, grid.divisor, e))
+  if self.lines.is_empty() {
+    return { ..self.with_values(y), precise: Some(grid), }
+  }
+  let source = self.lines
+  let lines : Array[GridPolynomial?] = Array::make(source.length(), None)
+  for i in 0..<source.length() {
+    guard source[i] is Some(p) else { continue }
+    let product = p.y_exp + fe
+    let e = if shift.is_zero() || product < se { product } else { se }
+    let offset = if shift.is_zero() {
+      0N
+    } else {
+      (shift * p.denominator) << (se - e)
+    }
+    let line = p.mapped(
+      factor << (product - e),
+      offset,
+      divisor * p.denominator,
+      e,
+    )
+    lines[i] = Some(line)
+    y[i] = line.at(self.axis[i])
+    y[i + 1] = line.at(self.axis[i + 1])
+  }
+  { ..self.with_values(y), lines, }
+}
+
+///|
 /// Apply a finite affine intensity calibration; scale may be negative.
 pub fn affine_intensity(
   input : Spectrum,
@@ -7,97 +64,860 @@ pub fn affine_intensity(
 ) -> Spectrum raise SpectralError {
   finite(scale, "intensity scale")
   finite(offset, "intensity offset")
-  let y = Array::make(input.length(), 0.0)
-  if offset == 0.0 || scale == 0.0 {
-    for i in 0..<input.length() {
-      y[i] = checked_result(
-        input.values[i] * scale + offset,
-        "intensity calibration",
+  guard input.optical is Some(origin) else {
+    return affine_values(input, scale, offset)
+  }
+  if scale == 1.0 && offset == 0.0 {
+    return input
+  }
+  // A uniform gain on transmission is a common offset in absorbance.
+  // An additive dark correction is not, so it invalidates the inverse.
+  if origin.from_absorbance && scale > 0.0 {
+    let (delta, multiplier, divisor) = gain_shift(scale)
+    // Use the same decimal ratio on both optical grids. Multiplying by
+    // binary 0.1 leaves a hidden positive signal after subtracting 1 from
+    // 10 * 0.1. A neighbouring gain is NOT a verified decimal ratio.
+    let calibrated = if multiplier == divisor {
+      affine_values(input, scale, offset)
+    } else {
+      let oe = grid_exponent([offset])
+      input.map_sections(
+        multiplier,
+        0,
+        grid_integer(offset, oe) * divisor,
+        oe,
+        divisor,
       )
+    }
+    if offset != 0.0 {
+      return calibrated
+    }
+    if (origin.percent && scale == 0.01) || (!origin.percent && scale == 100.0) {
+      return calibrated.optical_result(
+        origin.input,
+        from_absorbance=true,
+        percent=!origin.percent,
+      )
+    }
+    let shifted = affine_values(origin.input, 1.0, delta)
+    return calibrated.optical_result(
+      shifted,
+      from_absorbance=true,
+      percent=origin.percent,
+    )
+  }
+  let result = affine_values(input, scale, offset)
+  // T' = T^scale * 10^(-offset) in fractional units. Keep a shared
+  // grid for supported exponents and respect the physical domain of
+  // both conversions. Otherwise use ordinary exponential evaluation.
+  if !origin.from_absorbance &&
+    !origin.incomplete() &&
+    input.values.all(fn(a) { a >= 0.0 }) &&
+    offset.abs() <= 307.0 &&
+    result.values.all(fn(a) { a >= 0.0 }) {
+    let full = if origin.percent { 100.0 } else { 1.0 }
+    guard transmission_power(origin.input, full, scale, offset) is Some(scaled) else {
+      return result
+    }
+    if scaled.values.all(fn(t) { t >= 2.2250738585072014e-308 && t <= full }) {
+      return { ..result, optical: Some({ ..origin, input: scaled, }), }
+    }
+  }
+  result
+}
+
+///|
+// Decimal gains are the rounded representations of exact unit changes.
+// A log quotient can miss the integer by one ulp. Verify the proposed
+// power of ten against its correctly rounded value, not a tolerance.
+fn gain_shift(scale : Double) -> (Double, BigInt, BigInt) raise SpectralError {
+  let delta = -@math.ln(scale) / @math.ln(10.0)
+  let k = (delta.abs() + 0.5).to_int()
+  let ten = 10N.pow(BigInt::from_int(k))
+  if scale < 1.0 {
+    if scale == grid_value(1N, ten, 0) {
+      return (k.to_double(), 1N, ten)
+    }
+  } else if scale == grid_value(ten, 1N, 0) {
+    return (-k.to_double(), ten, 1N)
+  }
+  (delta, 1N, 1N)
+}
+
+///|
+// Floor of the square root of a strictly positive integer.
+fn integer_root(value : BigInt) -> BigInt {
+  let mut r = 1N << ((value.bit_length() + 1) / 2)
+  while true {
+    let next = (r + value / r) >> 1
+    if next >= r {
+      break
+    }
+    r = next
+  }
+  r
+}
+
+///|
+// Remove exact powers whose order divides an exponent denominator.
+fn root_component(f : BigInt, divisor : BigInt) -> (BigInt, BigInt) {
+  let mut base = f
+  let mut multiplicity = 1N
+  let mut order = 2
+  while order < base.bit_length() &&
+        multiplicity * BigInt::from_int(order) <= divisor {
+    let k = BigInt::from_int(order)
+    if (divisor % (multiplicity * k)).is_zero() &&
+      reference_root(base, k) is Some(root) {
+      base = root
+      multiplicity = multiplicity * k
+    } else {
+      order += 1
+    }
+  }
+  (base, multiplicity)
+}
+
+///|
+// Extract whole powers before rounding an irrational root. In particular
+// sqrt(3*k*k) must use the SAME multiplier for every k. Equal radicals
+// in numerator and denominator then cancel, without a tolerance test.
+fn relative_root(
+  value : BigInt,
+  degree : Int32,
+  factors : Array[BigInt],
+) -> BigInt {
+  let (odd, bits) = optical_parts(value)
+  let mut whole = 1N << (bits / degree)
+  let mut radicand = 1N << (bits % degree)
+  let mut rest = odd
+  for f in factors {
+    if rest == 1N {
+      break
+    }
+    let mut count = 0
+    while (rest % f).is_zero() {
+      rest = rest / f
+      count += 1
+    }
+    if count >= degree {
+      whole = whole * f.pow(BigInt::from_int(count / degree))
+    }
+    if count % degree != 0 {
+      radicand = radicand * f.pow(BigInt::from_int(count % degree))
+    }
+  }
+  radicand = radicand * rest
+  if radicand == 1N {
+    return whole << 192
+  }
+  if degree > 16 || (degree & (degree - 1)) != 0 {
+    // Non-dyadic roots are needed for absorbance ranges of e.g. three
+    // decades. Round the remaining radical only, not its rational scale.
+    let ln2 = transmission_ln(2N, 1N)
+    let log = optical_log(radicand, ln2)
+    let ln10 = 3N * ln2 + transmission_ln(5N, 4N)
+    let d = BigInt::from_int(degree) * ln10
+    let k = (log + d - 1N) / d
+    return whole * 10N.pow(k) * transmission_mantissa(k * d - log, d, ln10)
+  }
+  // floor(sqrt(floor(x))) = floor(sqrt(x)) for x >= 0.
+  let mut root = radicand << (192 * degree)
+  let mut q = degree
+  while q > 1 {
+    root = integer_root(root)
+    q = q / 2
+  }
+  whole * root
+}
+
+///|
+fn transmission_power(
+  source : Spectrum,
+  unit : Double,
+  scale : Double,
+  offset : Double,
+) -> Spectrum? raise SpectralError {
+  // Bound numerator and denominator of the dyadic exponent independently.
+  if scale < 0.125 || scale > 8.0 {
+    return None
+  }
+  let mut p = scale
+  while p != p.to_int().to_double() && p < 8.0 {
+    p = p * 2.0
+  }
+  if p > 8.0 || p != p.to_int().to_double() {
+    return None
+  }
+  let (t, full) = optical_grid(source, unit)
+  let mut common = full
+  for v in t {
+    common = optical_gcd(common, v)
+    if common == 1N {
+      break
+    }
+  }
+  let mut d = full / common
+  for i in 0..<t.length() {
+    t[i] = t[i] / common
+  }
+  let q = (p / scale).to_int()
+  let power = BigInt::from_int(p.to_int())
+  if d.bit_length() * p.to_int() > 4096 * q {
+    return None
+  }
+  let mut gain = @math.pow(10.0, -offset)
+  // A decimal offset may cancel a radical in the measured fraction:
+  // sqrt(0.1)*10^(-0.5) is exactly 0.1, not two rounded factors.
+  let decimal = offset * q.to_double()
+  let mut multiplier = 1N
+  let mut divisor = 1N
+  if decimal == decimal.to_int().to_double() && decimal.abs() <= 1024.0 {
+    let ten = 10N.pow(BigInt::from_int(decimal.abs().to_int()))
+    if decimal < 0.0 {
+      multiplier = ten
+    } else {
+      divisor = ten
+    }
+    gain = 1.0
+  }
+  if q > 1 {
+    // Read original channels across chunk boundaries; never factor a
+    // neighbour whose root has already been taken.
+    let raw = t.copy()
+    let full_power = d.pow(power) * divisor
+    optical_ranges(raw, d, 0, t.length(), fn(lo, hi, factors) {
+      if factors.is_empty() {
+        factors.push(5N)
+      }
+      // A coprime component may itself be a perfect power.
+      for j in 0..<factors.length() {
+        while true {
+          let root = integer_root(factors[j])
+          if root * root != factors[j] {
+            break
+          }
+          factors[j] = root
+        }
+      }
+      if lo == 0 {
+        d = relative_root(full_power, q, factors)
+      }
+      for i in lo..<hi {
+        t[i] = relative_root(raw[i].pow(power) * multiplier, q, factors)
+      }
+    })
+    if d.bit_length() > 4096 {
+      return None
     }
   } else {
-    // Preserve the low product bits when a large dark offset is removed.
-    let xe = grid_exponent(input.values)
-    let se = grid_exponent([scale])
-    let oe = grid_exponent([offset])
-    let e = if xe + se < oe { xe + se } else { oe }
-    let multiplier = grid_integer(scale, se) << (xe + se - e)
-    let shift = grid_integer(offset, e)
-    for i in 0..<input.length() {
-      y[i] = grid_value(
-        grid_integer(input.values[i], xe) * multiplier + shift,
-        1N,
-        e,
-      )
+    d = d.pow(power) * divisor
+    if d.bit_length() > 4096 {
+      return None
+    }
+    for i in 0..<t.length() {
+      t[i] = t[i].pow(power) * multiplier
     }
   }
-  spectrum(input.axis, y)
+  let e = grid_exponent([gain])
+  let factor = grid_integer(gain, e) * (if unit == 100.0 { 100N } else { 1N })
+  let y = Array::make(t.length(), 0.0)
+  for i in 0..<t.length() {
+    t[i] = t[i] * factor
+    y[i] = grid_value(t[i], d, e)
+  }
+  let grid = { values: t, divisor: d, exponent: e, }
+  Some({ ..source.with_values(y), precise: Some(grid), })
 }
 
 ///|
-/// Standard normal variate using sample standard deviation (n-1).
-pub fn snv(input : Spectrum) -> Spectrum raise SpectralError {
-  let center = mean(input.values)
-  // Work in scaled residual coordinates. The mean need not be exactly
-  // representable, and the unscaled sample deviation could be subnormal.
-  let y = input.values.map(fn(v) { v - center })
-  let scale = max_abs(y)
+fn affine_values(
+  input : Spectrum,
+  scale : Double,
+  offset : Double,
+) -> Spectrum raise SpectralError {
+  if scale == 1.0 && offset == 0.0 {
+    return input
+  }
   if scale == 0.0 {
-    raise Numerical("SNV requires nonconstant intensities")
+    return input.with_values(Array::make(input.length(), offset))
   }
-  for i in 0..<y.length() {
-    y[i] = y[i] / scale
+  if input.shape() is Some(p) {
+    let se = grid_exponent([scale])
+    let product = p.y_exp + se
+    let oe = grid_exponent([offset])
+    let e = if offset == 0.0 || product < oe { product } else { oe }
+    let factor = grid_integer(scale, se) << (product - e)
+    let shift = grid_integer(offset, e) * p.denominator
+    return p.mapped(factor, shift, p.denominator, e).sample(input.axis)
   }
-  let offset = mean(y)
-  let deviation = sample_deviation(y)
-  if deviation <= 1.0e-14 * (scaled_rms(input.values) / scale) {
-    raise Numerical("SNV requires nonconstant intensities")
-  }
-  for i in 0..<y.length() {
-    y[i] = (y[i] - offset) / deviation
-  }
-  spectrum(input.axis, y)
+  let se = grid_exponent([scale])
+  let oe = grid_exponent([offset])
+  input.map_sections(
+    grid_integer(scale, se),
+    se,
+    grid_integer(offset, oe),
+    oe,
+    1N,
+  )
 }
 
 ///|
-/// Normalize the full vector to unit Euclidean norm, retaining sign.
-pub fn unit_vector(input : Spectrum) -> Spectrum raise SpectralError {
-  // Normalize in scaled coordinates; never round the full norm back into
-  // the subnormal range before dividing by it.
-  let scale = max_abs(input.values)
-  if scale == 0.0 {
-    raise Numerical("cannot normalize a zero spectrum")
-  }
-  let y = input.values.map(fn(v) { v / scale })
-  let mut squares = 0.0
-  for v in y {
-    squares = squares + v * v
-  }
-  let norm = squares.sqrt()
-  for i in 0..<y.length() {
-    y[i] = y[i] / norm
-  }
-  spectrum(input.axis, y)
-}
-
-///|
-/// Map min/max onto [0,1]. A constant spectrum is rejected explicitly.
-pub fn range_normalize(input : Spectrum) -> Spectrum raise SpectralError {
-  let mut low = input.values[0]
+// Compute one affine map on the unrounded numerator grid. In particular,
+// n*y - sum is exactly zero at a mean channel. Recentring after division
+// by a rounded scale could give that channel a spurious sign.
+fn Spectrum::normalize_grid(
+  self : Spectrum,
+  center~ : Bool = false,
+  range~ : Bool = false,
+) -> Spectrum raise SpectralError {
+  let source = { ..self, projection: self.shape(), }
+  let grid = source.sample_grid()
+  let raw = grid.values
+  let mut low = raw[0]
   let mut high = low
-  for v in input.values {
+  let mut total = 0N
+  let mut squares = 0N
+  for v in raw {
     if v < low {
       low = v
     }
     if v > high {
       high = v
     }
+    if !range {
+      squares = squares + v * v
+      if center {
+        total = total + v
+      }
+    }
   }
-  let span = high - low
-  if span == 0.0 {
-    raise Numerical("constant spectrum has no range")
+  let n = if center { BigInt::from_int(self.length()) } else { 1N }
+  let offset = if range { low } else { total }
+  let (divisor, exponent) = if range {
+    // A precise crop or affine map can hide real variation in the rounded values.
+    if low == high {
+      raise Numerical("constant spectrum has no range")
+    }
+    (high - low, 0)
+  } else {
+    if center && low == high {
+      raise Numerical("SNV requires nonconstant intensities")
+    }
+    let left = (low * n - offset).abs()
+    let right = (high * n - offset).abs()
+    let peak = if left > right { left } else { right }
+    if peak.is_zero() {
+      raise Numerical("cannot normalize a zero spectrum")
+    }
+    // Only round the dimensionless norm, even for subnormal samples.
+    // sum((n*y - total)^2) = n * (n * squares - total^2).
+    let norm2 = if center {
+      let variance = n * squares - total * total
+      if variance * 10000000000000000000000000000N <= (n - 1N) * squares {
+        raise Numerical(
+          "SNV rejects near-constant intensities (sample deviation <= 1e-14 times RMS)",
+        )
+      }
+      grid_value(n * variance, (n - 1N) * peak * peak, 0)
+    } else {
+      grid_value(squares, peak * peak, 0)
+    }
+    let norm = norm2.sqrt()
+    let e = grid_exponent([norm])
+    (peak * grid_integer(norm, e), -e)
   }
-  spectrum(input.axis, input.values.map(fn(v) { (v - low) / span }))
+  if source.projection is Some(p) {
+    return p.mapped(n, -offset, divisor, exponent).sample(self.axis)
+  }
+  if !range && !self.lines.is_empty() {
+    return self.map_sections(
+      n * grid.divisor,
+      exponent - grid.exponent,
+      -offset,
+      exponent,
+      divisor,
+    )
+  }
+  let values = raw.map(fn(v) { n * v - offset })
+  let y = Array::make(self.length(), 0.0)
+  for i in 0..<self.length() {
+    y[i] = grid_value(values[i], divisor, exponent)
+  }
+  let result = self.with_values(y)
+  { ..result, precise: Some({ values, exponent, divisor, }), }
+}
+
+///|
+/// Standard normal variate using sample standard deviation (n-1).
+pub fn snv(input : Spectrum) -> Spectrum raise SpectralError {
+  input.normalize_grid(center=true)
+}
+
+///|
+/// Normalize the full vector to unit Euclidean norm, retaining sign.
+pub fn unit_vector(input : Spectrum) -> Spectrum raise SpectralError {
+  input.normalize_grid().after_transmission_gain(input)
+}
+
+///|
+// Positive rescaling changes every absorbance by the same constant.
+// Anchor that constant at the strongest resulting transmission rather
+// than dividing two scales or subtracting two large rounded logarithms.
+// An additive scatter correction does not preserve transmission ratios.
+fn Spectrum::after_transmission_gain(
+  self : Spectrum,
+  source : Spectrum,
+) -> Spectrum raise SpectralError {
+  guard source.optical is Some(origin) && origin.from_absorbance else {
+    return self
+  }
+  let a = origin.input.sample_grid()
+  let mut low = a.values[0]
+  let mut peak = self.values[0]
+  for i in 1..<self.length() {
+    if a.values[i] < low {
+      low = a.values[i]
+    }
+    if self.values[i] > peak {
+      peak = self.values[i]
+    }
+  }
+  if peak < 2.2250738585072014e-308 {
+    return self
+  }
+  let percent = peak > 1.0
+  let (delta, _, _) = gain_shift(peak)
+  let anchor = delta + (if percent { 2.0 } else { 0.0 })
+  let ae = grid_exponent([anchor])
+  let e = if ae < a.exponent { ae } else { a.exponent }
+  let offset = grid_integer(anchor, e) * a.divisor
+  let values = a.values.map(fn(v) { ((v - low) << (a.exponent - e)) + offset })
+  let y = values.map(v => grid_value(v, a.divisor, e))
+  let grid : SampleGrid = { values, exponent: e, divisor: a.divisor, }
+  let shifted = { ..self.with_values(y), precise: Some(grid), }
+  self.optical_result(shifted, from_absorbance=true, percent~)
+}
+
+///|
+/// Map min/max onto [0,1]. A constant spectrum is rejected explicitly.
+pub fn range_normalize(input : Spectrum) -> Spectrum raise SpectralError {
+  let result = input.normalize_grid(range=true)
+  guard input.optical is Some(origin) && !origin.from_absorbance else {
+    return result
+  }
+  // Over k complete decades the inverse is (T / max(T))^(1/k).
+  // Certify that span on actual transmission samples, not by rounding
+  // a difference of logarithms. This includes the identity at [0,1].
+  let unit = if origin.percent { 100.0 } else { 1.0 }
+  let (t, _) = optical_grid(origin.input, unit) catch { _ => return result }
+  let mut low = t[0]
+  let mut high = t[0]
+  let mut common = t[0]
+  for v in t {
+    if v < low {
+      low = v
+    }
+    if v > high {
+      high = v
+    }
+    common = optical_gcd(common, v)
+  }
+  let mut degree = 0
+  while low < high && degree < 326 {
+    low = low * 10N
+    degree += 1
+  }
+  if low != high || degree == 0 {
+    return result
+  }
+  high = high / common
+  if high.bit_length() > 4096 {
+    return result
+  }
+  for i in 0..<t.length() {
+    t[i] = t[i] / common
+  }
+  result.root_inverse(t, high, degree, origin.percent)
+}
+
+///|
+// Both an absorbance mean and a span of k decades require the same
+// operation: take a common k-th root without rounding shared factors.
+fn Spectrum::root_inverse(
+  self : Spectrum,
+  t : Array[BigInt],
+  high : BigInt,
+  degree : Int32,
+  percent : Bool,
+) -> Spectrum raise SpectralError {
+  let d = Array::make(t.length(), high)
+  if degree > 1 {
+    // Never send a missing channel to the positive factorization code.
+    let raw = t.map(fn(v) { if v.is_zero() { 1N } else { v } })
+    optical_ranges(raw, high, 0, t.length(), fn(lo, hi, factors) {
+      for j in 0..<factors.length() {
+        factors[j] = root_component(factors[j], BigInt::from_int(degree)).0
+      }
+      let scale = relative_root(high, degree, factors)
+      for i in lo..<hi {
+        if t[i].is_zero() {
+          d[i] = 0N
+          continue
+        }
+        t[i] = relative_root(raw[i], degree, factors)
+        d[i] = scale
+      }
+    })
+  }
+  self.cache_inverse(t, d, self.sample_grid(), percent)
+}
+
+///|
+// ln(a/b) for 1 <= a/b <= 2 via 2*atanh((a-b)/(a+b)). The argument
+// is at most 1/3; each term loses at least three bits. Keep 32 guard
+// bits beyond 160, including for a one-ulp deficit at 100%.
+fn transmission_ln(a : BigInt, b : BigInt) -> BigInt {
+  let mut term = ((a - b) << 192) / (a + b)
+  let square = (term * term) >> 192
+  let mut sum = term
+  let mut k = 3N
+  while !term.is_zero() {
+    term = (term * square) >> 192
+    sum = sum + term / k
+    k = k + 2N
+  }
+  sum << 1
+}
+
+///|
+// Separate the exact binary scale before taking a logarithm. In particular,
+// multiplying a sample by any power of two changes only this integer part.
+fn optical_parts(v : BigInt) -> (BigInt, Int32) {
+  let mut odd = v
+  let mut shift = 0
+  let block = 1N << 64
+  while (odd % block).is_zero() {
+    odd = odd >> 64
+    shift += 64
+  }
+  let tail = (odd % block).to_uint64().ctz()
+  (odd >> tail, shift + tail)
+}
+
+///|
+// Most odd factors are at most the 53 bits of a measured mantissa. Avoid
+// allocating BigInts for every Euclidean step on unrelated channels.
+fn optical_gcd(x : BigInt, y : BigInt) -> BigInt {
+  if x.bit_length() > 64 || y.bit_length() > 64 {
+    return grid_gcd(x, y)
+  }
+  let mut a = x.to_uint64()
+  let mut b = y.to_uint64()
+  while b != 0UL {
+    let r = a % b
+    a = b
+    b = r
+  }
+  BigInt::from_uint64(a)
+}
+
+///|
+// Split shared integer factors by gcd, not by estimating the shape of a
+// spectrum. Pairwise coprime components give *one* log per component, so
+// products and powers stay additive even across reversals and masked peaks.
+// Bound the table for arbitrary, unrelated observations. Exceeding the
+// bound triggers subdivision, not a spectrum-wide loss of shared factors.
+fn optical_basis(t : Array[BigInt], full : BigInt) -> Array[BigInt] {
+  let factors = [5N]
+  let pending = []
+  for k in 0..<=t.length() {
+    let (odd, _) = optical_parts(if k == t.length() { full } else { t[k] })
+    pending.push(odd)
+    while pending.pop() is Some(v) {
+      if v == 1N {
+        continue
+      }
+      let mut new_factor = true
+      for i in 0..<factors.length() {
+        let f = factors[i]
+        let g = optical_gcd(f, v)
+        if g == 1N {
+          continue
+        }
+        if g != f {
+          factors[i] = g
+          pending.push(f / g)
+        }
+        let mut rest = v / g
+        while (rest % g).is_zero() {
+          rest = rest / g
+        }
+        if rest != 1N {
+          pending.push(rest)
+        }
+        new_factor = false
+        break
+      }
+      if new_factor {
+        if factors.length() >= 32 {
+          return []
+        }
+        factors.push(v)
+      }
+    }
+  }
+  factors
+}
+
+///|
+// Return a fixed-point natural log. The base-10 divisor is shared by all
+// channels, rather than rounding each division before later subtraction.
+fn optical_log(v : BigInt, ln2 : BigInt) -> BigInt {
+  let power = v.bit_length() - 1
+  BigInt::from_int(power) * ln2 + transmission_ln(v, 1N << power)
+}
+
+///|
+fn optical_grid(
+  input : Spectrum,
+  denominator : Double,
+  residuals~ : Bool = false,
+) -> (Array[BigInt], BigInt) raise SpectralError {
+  let source = input.sample_grid()
+  let e = if source.exponent < 0 { source.exponent } else { 0 }
+  let t = source.values.map(fn(v) { v << (source.exponent - e) })
+  // A calibrated full-scale reading (e.g. 100 * 0.01) can differ from
+  // one by a fraction of an ulp. Use its grid unit as the reference. Do
+  // not round unrelated measurements and destroy their exact ratios.
+  let mut full = grid_integer(denominator, e) * source.divisor
+  let mut observed = false
+  for i in 0..<input.length() {
+    if input.values[i] == denominator && (!observed || t[i] > full) {
+      full = t[i]
+      observed = true
+    }
+  }
+  for i in 0..<input.length() {
+    if input.values[i] == denominator {
+      t[i] = full
+    }
+    // Internal inverses of signed absorbance residuals can exceed full
+    // scale or be unavailable (zero). Public conversions remain strict.
+    if !residuals && (t[i] <= 0N || t[i] > full) {
+      raise Invalid("transmittance outside physical interval")
+    }
+  }
+  (t, full)
+}
+
+///|
+fn optical_ranges(
+  t : Array[BigInt],
+  full : BigInt,
+  lo : Int32,
+  hi : Int32,
+  visit : (Int32, Int32, Array[BigInt]) -> Unit,
+) -> Unit {
+  let count = hi - lo
+  // Rebuild small tables locally when a large collection of unrelated
+  // channels cannot share one. Both sides of a split include neighbouring
+  // samples, so a peak spanning the split has the same multiplicative
+  // context. Only write each owned channel once.
+  let start = if lo < 8 { 0 } else { lo - 8 }
+  let stop = if hi + 8 > t.length() { t.length() } else { hi + 8 }
+  let nearby = if start == 0 && stop == t.length() {
+    t
+  } else {
+    Array::makei(stop - start, fn(i) { t[start + i] })
+  }
+  let factors = optical_basis(nearby, full)
+  if factors.is_empty() && count > 1 {
+    let mid = lo + count / 2
+    optical_ranges(t, full, lo, mid, visit)
+    optical_ranges(t, full, mid, hi, visit)
+    return
+  }
+  visit(lo, hi, factors)
+}
+
+///|
+fn optical_logs(
+  t : Array[BigInt],
+  full : BigInt,
+  ln2 : BigInt,
+  lo : Int32,
+  hi : Int32,
+  out : Array[BigInt],
+) -> Unit {
+  optical_ranges(t, full, lo, hi, fn(start, stop, factors) {
+    let logs = factors.map(fn(f) { optical_log(f, ln2) })
+    let log_value = fn(v : BigInt) {
+      if factors.is_empty() {
+        return optical_log(v, ln2)
+      }
+      let (odd, shift) = optical_parts(v)
+      let mut u = odd
+      let mut result = BigInt::from_int(shift) * ln2
+      for i in 0..<factors.length() {
+        if u == 1N {
+          break
+        }
+        let f = factors[i]
+        while (u % f).is_zero() {
+          u = u / f
+          result = result + logs[i]
+        }
+      }
+      result
+    }
+    let reference = log_value(full)
+    for i in start..<stop {
+      let v = t[i]
+      let delta = reference - log_value(v)
+      out[i] = if delta < 1048576N && v != full {
+        transmission_ln(full, v)
+      } else {
+        delta
+      }
+    }
+  })
+}
+
+///|
+// For coprime positive p,q, a^q == b^p iff both are powers of the
+// same integer. Cancel the smaller power using exact division, without
+// ever raising numbers to exponents derived from coordinate spacings.
+fn matching_powers(a : BigInt, b : BigInt, p : BigInt, q : BigInt) -> Bool {
+  if a == 1N || b == 1N {
+    return a == b
+  }
+  if p >= BigInt::from_int(a.bit_length()) ||
+    q >= BigInt::from_int(b.bit_length()) {
+    return false
+  }
+  let mut x = a
+  let mut y = b
+  let mut m = p
+  let mut n = q
+  while m != n {
+    if m > n {
+      if x <= y || !(x % y).is_zero() {
+        return false
+      }
+      x = x / y
+      m = m - n
+    } else {
+      if y <= x || !(y % x).is_zero() {
+        return false
+      }
+      y = y / x
+      n = n - m
+    }
+  }
+  x == y
+}
+
+///|
+// Test (a/b)^q == (b/c)^p separately on the reduced numerators and
+// denominators. Equal ratios also certify a line in sample index even
+// if the physical axis is irregular (used by channel-based baselines).
+fn optical_steps(
+  a : BigInt,
+  b : BigInt,
+  c : BigInt,
+  left : BigInt,
+  right : BigInt,
+) -> (BigInt, BigInt)? {
+  if b * b == a * c {
+    return Some((1N, 1N))
+  }
+  if left == right || !((a > b && b > c) || (a < b && b < c)) {
+    return None
+  }
+  let unit = grid_gcd(left, right)
+  let p = left / unit
+  let q = right / unit
+  let ab = grid_gcd(a, b)
+  let bc = grid_gcd(b, c)
+  if matching_powers(a / ab, b / bc, p, q) &&
+    matching_powers(b / ab, c / bc, p, q) {
+    Some((p, q))
+  } else {
+    None
+  }
+}
+
+///|
+fn Spectrum::optical_result(
+  self : Spectrum,
+  input : Spectrum,
+  from_absorbance~ : Bool,
+  percent~ : Bool,
+) -> Spectrum raise SpectralError {
+  let source = { ..input, optical: None, }
+  // A later gain can bring a subnormal transmission back into the normal
+  // range, but cannot undo the quantization. Commit the actual reading
+  // on both grids now, preserving all unaffected channels independently.
+  if from_absorbance && self.values.any(fn(t) { t < 2.2250738585072014e-308 }) {
+    let indices = Array::makei(self.length(), fn(i) {
+      if self.values[i] < 2.2250738585072014e-308 {
+        -1
+      } else {
+        i
+      }
+    })
+    let observed = self.with_values(self.values).recover_channels(self, indices)
+    if self.values.any(fn(t) { t <= 0.0 }) {
+      return observed
+    }
+    // Other channels may be outside the inverse domain until a later
+    // calibration or crop. Do not take their logarithm in this step.
+    let tiny = self.with_values(
+      Array::makei(self.length(), fn(i) {
+        if indices[i] < 0 {
+          self.values[i]
+        } else {
+          1.0
+        }
+      }),
+    )
+    let measured = measured_absorbance(tiny, if percent { 100.0 } else { 1.0 })
+    let inverse = measured.recover_channels(source, indices)
+    return {
+      ..observed,
+      optical: Some({ input: inverse, from_absorbance, percent, }),
+    }
+  }
+  { ..self, optical: Some({ input: source, from_absorbance, percent, }), }
+}
+
+///|
+// A negative index denotes a changed measurement. Restore only channels
+// whose original sample is known, never a neighbouring approximation.
+fn Spectrum::recover_channels(
+  self : Spectrum,
+  original : Spectrum,
+  indices : Array[Int32],
+) -> Spectrum raise SpectralError {
+  let a = original.sample_grid()
+  let b = self.sample_grid()
+  let e = if a.exponent < b.exponent { a.exponent } else { b.exponent }
+  let y = self.values()
+  let v = Array::make(self.length(), 0N)
+  let d = Array::make(self.length(), 1N)
+  for i in 0..<self.length() {
+    let j = indices[i]
+    if j < 0 {
+      v[i] = b.values[i] << (b.exponent - e)
+      d[i] = b.divisor
+    } else {
+      y[i] = original.values[j]
+      v[i] = a.values[j] << (a.exponent - e)
+      d[i] = a.divisor
+    }
+  }
+  self.with_values(y).use_fractions(v, d, e, a.divisor)
 }
 
 ///|
@@ -108,23 +928,505 @@ pub fn absorbance(
   percent~ : Bool = false,
 ) -> Spectrum raise SpectralError {
   let denominator = if percent { 100.0 } else { 1.0 }
-  let y = Array::make(input.length(), 0.0)
-  for i in 0..<input.length() {
-    let t = input.values[i]
+  for t in input.values {
     if t <= 0.0 || t > denominator {
       raise Invalid("transmittance outside physical interval")
     }
-    // Do not round a tiny percent to zero. Near 100%, avoid cancellation
-    // by using the exact deficit before dividing by 100.
-    y[i] = if percent && t < 1.0 {
-      2.0 - @math.log10(t)
-    } else if percent && t >= 50.0 {
-      -@math.ln_1p((t - 100.0) / 100.0) / @math.ln(10.0)
+  }
+  if input.optical is Some(origin) && origin.from_absorbance {
+    // Reading fractions as percentages adds log10(100) to absorbance.
+    // The public domain check above still applies in the opposite direction.
+    let original = if origin.percent == percent {
+      origin.input
     } else {
-      -@math.log10(t / denominator)
+      affine_intensity(origin.input, 1.0, if percent { 2.0 } else { -2.0 })
+    }
+    if original.values.any(fn(a) { a < 0.0 }) {
+      return measured_absorbance(input, denominator).optical_result(
+        input,
+        from_absorbance=false,
+        percent~,
+      )
+    }
+    let result = if input.values.all(fn(t) { t >= 2.2250738585072014e-308 }) {
+      original
+    } else {
+      // Subnormal transmission loses significant digits. Use the measured
+      // logarithm there only; a distant underflow must not round a blank.
+      let measured = measured_absorbance(input, denominator)
+      let indices = Array::makei(input.length(), fn(i) {
+        if input.values[i] < 2.2250738585072014e-308 {
+          -1
+        } else {
+          i
+        }
+      })
+      measured.recover_channels(original, indices)
+    }
+    return result.optical_result(input, from_absorbance=false, percent~)
+  }
+  measured_absorbance(input, denominator).optical_result(
+    input,
+    from_absorbance=false,
+    percent~,
+  )
+}
+
+///|
+fn measured_absorbance(
+  input : Spectrum,
+  denominator : Double,
+) -> Spectrum raise SpectralError {
+  let n = input.length()
+  // Represent the actual ratio before taking any logarithm. This avoids
+  // both percent underflow and inconsistent rounding at unit boundaries.
+  let (t, full) = optical_grid(input, denominator)
+  let ln2 = transmission_ln(2N, 1N)
+  let ln10 = 3N * ln2 + transmission_ln(5N, 4N)
+  let logs = Array::make(n, 0N)
+  optical_logs(t, full, ln2, 0, n, logs)
+  // Join consecutive certified steps. An index-linear section may share
+  // an interval with a physically linear one. Track their relative log
+  // increments as fractions, then interpolate once between the endpoints.
+  let xe = grid_exponent(input.axis)
+  let x = input.axis.map(fn(v) { grid_integer(v, xe) })
+  let a = Array::make(n, 1N)
+  let d = Array::make(n, 1N)
+  let mut left = 0
+  let mut common = 1N
+  a[0] = logs[0]
+  for i in 2..<=n {
+    let last = i - 1
+    if i < n &&
+      optical_steps(t[i - 2], t[last], t[i], x[last] - x[i - 2], x[i] - x[last])
+      is Some((p, q)) {
+      let num = a[last] * q
+      let den = d[last] * p
+      let g = grid_gcd(num, den)
+      a[i] = num / g
+      d[i] = den / g
+      common = common / grid_gcd(common, d[i]) * d[i]
+      continue
+    }
+    let end = logs[last]
+    if last > left + 1 {
+      let mut width = 0N
+      for j in (left + 1)..<=last {
+        width = width + a[j] * (common / d[j])
+        a[j] = width
+      }
+      for j in (left + 1)..<last {
+        a[j] = a[left] * (width - a[j]) + end * a[j]
+        d[j] = width
+      }
+    }
+    a[last] = end
+    d[last] = 1N
+    common = 1N
+    left = last
+  }
+  let y = Array::make(n, 0.0)
+  for i in 0..<n {
+    d[i] = d[i] * ln10
+    y[i] = grid_value(a[i], d[i], 0)
+  }
+  spectrum(input.axis, y).use_fractions(a, d, 0, ln10)
+}
+
+///|
+// A sparse background mask can skip several geometric steps. Accept
+// their ratio only when both reduced terms have exact integer roots.
+fn reference_root(v : BigInt, k : BigInt) -> BigInt? {
+  if k == 1N || v == 1N {
+    return Some(v)
+  }
+  if k >= BigInt::from_int(v.bit_length()) || v.bit_length() > 4096 {
+    return None
+  }
+  if k == 2N {
+    let root = integer_root(v)
+    return if root * root == v { Some(root) } else { None }
+  }
+  let bits = (v.bit_length() - 1) / k.to_int() + 1
+  let mut low = 1N << (bits - 1)
+  let mut high = low << 1
+  while low < high {
+    let mid = (low + high) >> 1
+    let power = mid.pow(k)
+    if power == v {
+      return Some(mid)
+    }
+    if power < v {
+      low = mid + 1N
+    } else {
+      high = mid
     }
   }
-  spectrum(input.axis, y)
+  None
+}
+
+///|
+// A constant least-squares fit in absorbance uses the geometric mean
+// of the selected transmissions, even if no channel equals that mean.
+// Remove common units first, then try an exact root of a bounded product.
+fn geometric_reference(t : Array[BigInt], mask : Array[Bool]) -> BigInt? {
+  let mut common = 0N
+  let mut n = 0
+  for i in 0..<t.length() {
+    if mask[i] {
+      common = grid_gcd(common, t[i])
+      n += 1
+    }
+  }
+  let mut product = 1N
+  for i in 0..<t.length() {
+    if mask[i] {
+      let v = t[i] / common
+      if product.bit_length() + v.bit_length() > 4097 {
+        return None
+      }
+      product = product * v
+    }
+  }
+  guard reference_root(product, BigInt::from_int(n)) is Some(root) else {
+    return None
+  }
+  Some(common * root)
+}
+
+///|
+// A bounded, signed exponent for private inverse grids. Decompose into
+// floor(a) and a fractional phase so equal phases share the same value,
+// even when the two absorbances have opposite signs.
+fn inverse_fraction(
+  num : BigInt,
+  den : BigInt,
+  ln10 : BigInt,
+) -> (BigInt, BigInt) {
+  let k = if num < 0N { -((-num + den - 1N) / den) } else { num / den }
+  if k < -420N || k > 420N {
+    return (0N, 1N)
+  }
+  let phase = transmission_mantissa(num - k * den, den, ln10)
+  let scale = 10N.pow(k.abs())
+  if k < 0N {
+    (phase * scale, 1N << 192)
+  } else {
+    (phase, scale << 192)
+  }
+}
+
+///|
+// Subtracting a measured baseline b in absorbance multiplies the
+// corresponding transmission by 10^b. In particular a correction on a
+// distant channel must not destroy the exact inverse of an untouched one.
+fn Spectrum::after_measured_baseline(
+  self : Spectrum,
+  input : Spectrum,
+  baseline : Array[Double],
+) -> Spectrum raise SpectralError {
+  guard input.optical is Some(origin) else { return self }
+  let unit = if origin.percent { 100.0 } else { 1.0 }
+  if origin.from_absorbance {
+    let observed = measured_absorbance(self, unit) catch { _ => return self }
+    let indices = Array::makei(self.length(), fn(i) {
+      if baseline[i] == 0.0 {
+        i
+      } else {
+        -1
+      }
+    })
+    let a = observed.recover_channels(origin.input, indices)
+    return self.optical_result(a, from_absorbance=true, percent=origin.percent)
+  }
+  let (v, full) = optical_grid(origin.input, unit, residuals=true)
+  let d = Array::make(self.length(), full)
+  let ln10 = 3N * transmission_ln(2N, 1N) + transmission_ln(5N, 4N)
+  let e = grid_exponent(baseline)
+  let shift = if e > 0 { e } else { 0 }
+  let divisor = 1N << (shift - e)
+  for i in 0..<self.length() {
+    if baseline[i] == 0.0 {
+      continue
+    }
+    let (a, b) = inverse_fraction(
+      -grid_integer(baseline[i], e) << shift,
+      divisor,
+      ln10,
+    )
+    v[i] = v[i] * a
+    d[i] = d[i] * b
+  }
+  self.cache_inverse(v, d, self.sample_grid(), origin.percent)
+}
+
+///|
+// A - B = -log10(T / Tref). Retain the ratio, rather than evaluating
+// exp(log(T) - log(Tref)) independently at each channel. A fitted
+// constant has one common divisor. For a varying reference use exact
+// zero residuals and integer multiples of their fitted log spacing.
+fn Spectrum::after_optical_background(
+  self : Spectrum,
+  raw : Spectrum,
+  background? : (Array[Bool], Int32),
+) -> Spectrum raise SpectralError {
+  guard raw.optical is Some(origin) &&
+    !origin.from_absorbance &&
+    self.precise is Some(g) else {
+    return self
+  }
+  let mut anchor = -1
+  for i in 0..<self.length() {
+    if g.values[i].is_zero() {
+      anchor = i
+      break
+    }
+  }
+  let anchored = anchor >= 0
+  if !anchored {
+    if background is None {
+      return self
+    }
+    anchor = 0
+  }
+  let a = raw.sample_grid()
+  let e = if a.exponent < g.exponent { a.exponent } else { g.exponent }
+  let left = g.divisor << (a.exponent - e)
+  let right = a.divisor << (g.exponent - e)
+  let base = a.values[anchor] * left - g.values[anchor] * right
+  let gaps = Array::makei(self.length(), fn(i) {
+    a.values[i] * left - g.values[i] * right - base
+  })
+  let mut stride = 0N
+  let mut other = anchor
+  for i in 0..<self.length() {
+    if gaps[i].is_zero() {
+      continue
+    }
+    stride = grid_gcd(stride, gaps[i].abs())
+    if g.values[i].is_zero() &&
+      (other == anchor || gaps[i].abs() < gaps[other].abs()) {
+      other = i
+    }
+  }
+  let unit = if origin.percent { 100.0 } else { 1.0 }
+  let (t, full) = optical_grid(origin.input, unit) catch { _ => return self }
+  if !stride.is_zero() && other == anchor {
+    return self.projected_inverse(t, full, background, g, origin.percent)
+  }
+  let (reference, denominator) = if anchored {
+    (t[anchor], 1N)
+  } else {
+    guard background is Some((selected, _)) && stride.is_zero() && base >= 0N else {
+      return self
+    }
+    match geometric_reference(t, selected) {
+      Some(mean) => (mean, 1N)
+      None => {
+        // Even an irrational reference is a SINGLE multiplier. Round it
+        // once at working precision so it cannot bend a linear spectrum.
+        let b = if e > 0 { base << e } else { base }
+        let d = (a.divisor * g.divisor) << (if e < 0 { -e } else { 0 })
+        let k = b / d
+        if k > 325N {
+          return self
+        }
+        let ln10 = 3N * transmission_ln(2N, 1N) + transmission_ln(5N, 4N)
+        let m = transmission_mantissa(b - k * d, d, ln10)
+        (full * m, 10N.pow(k) << 192)
+      }
+    }
+  }
+  let (num, den) = if stride.is_zero() {
+    (1N, 1N)
+  } else {
+    let k = gaps[other].abs() / stride
+    let h = grid_gcd(t[anchor], t[other])
+    guard reference_root(t[anchor] / h, k) is Some(p) &&
+      reference_root(t[other] / h, k) is Some(q) else {
+      return self.projected_inverse(t, full, background, g, origin.percent)
+    }
+    if gaps[other] > 0N {
+      (p, q)
+    } else {
+      (q, p)
+    }
+  }
+  let width = if num > den { num.bit_length() } else { den.bit_length() }
+  let limit = BigInt::from_int(4096 / width)
+  let v = Array::make(self.length(), 0N)
+  let d = Array::make(self.length(), 1N)
+  for i in 0..<self.length() {
+    let k = if stride.is_zero() { 0N } else { gaps[i].abs() / stride }
+    if k > limit {
+      d[i] = 0N
+      continue
+    }
+    let (p, q) = if gaps[i] < 0N { (den, num) } else { (num, den) }
+    v[i] = t[i] * denominator * p.pow(k)
+    d[i] = reference * q.pow(k)
+  }
+  self.cache_inverse(v, d, g, origin.percent)
+}
+
+///|
+// Least squares is linear in the observations. In log space we can fit
+// the integer multiplicities of each shared factor instead of taking a
+// separate exponential at every channel. This also works when a sloped
+// background misses every observation: no two zero residuals are needed.
+fn Spectrum::projected_inverse(
+  self : Spectrum,
+  t : Array[BigInt],
+  full : BigInt,
+  background : (Array[Bool], Int32)?,
+  residual : SampleGrid,
+  percent : Bool,
+) -> Spectrum raise SpectralError {
+  guard background is Some((mask, degree)) else { return self }
+  let axis = []
+  let selected = []
+  for i in 0..<t.length() {
+    if mask[i] {
+      axis.push(self.axis[i])
+      selected.push(t[i])
+    }
+  }
+  let factors = optical_basis(selected, full)
+  if factors.is_empty() {
+    return self
+  }
+  factors.push(2N)
+  let xe = grid_exponent(self.axis)
+  let x = self.axis.map(fn(v) { grid_integer(v, xe) })
+  let v = t.copy()
+  let d = Array::make(t.length(), 1N)
+  let phase = Array::make(t.length(), 0N)
+  let ln2 = transmission_ln(2N, 1N)
+  let mut divisor = 1N
+  for f in factors {
+    let powers = selected.map(fn(value) {
+      if f == 2N {
+        return BigInt::from_int(optical_parts(value).1)
+      }
+      let mut a = value
+      let mut n = 0N
+      while (a % f).is_zero() {
+        a = a / f
+        n = n + 1N
+      }
+      n
+    })
+    if powers.all(fn(p) { p.is_zero() }) {
+      continue
+    }
+    // The same design matrix and grid yield the same determinant for
+    // every column, including constant powers and irregular coordinates.
+    let model = moment_fit(axis, [], degree, xe, precise={
+      values: powers,
+      divisor: 1N,
+      exponent: 0,
+    }) catch {
+      _ => return self
+    }
+    divisor = model.denominator
+    // A mask may only expose perfect powers, e.g. 9 instead of 3.
+    // Reduce the basis once against the common exponent denominator:
+    // 9^(1/4) and 9^(3/4) differ by exactly 3, not by two independent
+    // rounded multipliers. No prime factorization of readings is needed.
+    if f.bit_length() > 4096 {
+      return self
+    }
+    let (base, multiplicity) = root_component(f, divisor)
+    let log = optical_log(base, ln2)
+    let limit = BigInt::from_int(4096 / base.bit_length())
+    for i in 0..<t.length() {
+      if d[i].is_zero() {
+        continue
+      }
+      let a = evaluate_grid(model.coefficients, x[i]) * multiplicity
+      let r = (a % divisor + divisor) % divisor
+      let whole = (a - r) / divisor
+      if whole.abs() > limit {
+        d[i] = 0N
+        continue
+      }
+      if whole < 0N {
+        v[i] = v[i] * base.pow(-whole)
+      } else {
+        d[i] = d[i] * base.pow(whole)
+      }
+      if !r.is_zero() {
+        phase[i] = phase[i] + r * log
+      }
+      if d[i].bit_length() > 4096 || v[i].bit_length() > 4096 {
+        d[i] = 0N
+      }
+    }
+  }
+  // Only the non-rational remainder needs an exponential. Equal phases
+  // receive the same multiplier, keeping ratios exact across a crop.
+  let ln10 = 3N * ln2 + transmission_ln(5N, 4N)
+  let scale = divisor * ln10
+  for i in 0..<t.length() {
+    if !d[i].is_zero() && !phase[i].is_zero() {
+      let k = phase[i] / scale
+      if k > 1200N {
+        d[i] = 0N
+        continue
+      }
+      v[i] = v[i] * transmission_mantissa(phase[i] % scale, scale, ln10)
+      d[i] = d[i] * (10N.pow(k) << 192)
+    }
+  }
+  self.cache_inverse(v, d, residual, percent)
+}
+
+///|
+// Zero cannot be a valid inverse transmission. In the private cache
+// only, mark unavailable channels with zero until a selection drops
+// them. Never expose those entries, transform them, or rank them.
+fn OpticalSource::incomplete(self : OpticalSource) -> Bool {
+  !self.from_absorbance && self.input.values.any(fn(t) { t == 0.0 })
+}
+
+///|
+fn Spectrum::cache_inverse(
+  self : Spectrum,
+  v : Array[BigInt],
+  d : Array[BigInt],
+  g : SampleGrid,
+  percent : Bool,
+) -> Spectrum raise SpectralError {
+  let y = Array::make(self.length(), 0.0)
+  for i in 0..<self.length() {
+    let top = v[i]
+    let bottom = d[i]
+    if !bottom.is_zero() &&
+      (top == bottom) == g.values[i].is_zero() &&
+      (top > bottom) == (g.values[i] < 0N) &&
+      (
+        top <= bottom ||
+        (self.values[i] < 0.0 && top.bit_length() - bottom.bit_length() <= 333)
+      ) {
+      let h = grid_gcd(top, bottom)
+      v[i] = top / h * (if percent { 100N } else { 1N })
+      d[i] = bottom / h
+      let value = grid_value(v[i], d[i], 0)
+      if value >= 2.2250738585072014e-308 && value <= 1.0e100 {
+        y[i] = value
+        continue
+      }
+    }
+    // A remote extrapolation can exceed the inverse's range. Do not
+    // invalidate an entire in-band projection because of that channel.
+    v[i] = 0N
+    d[i] = 1N
+  }
+  if y.all(fn(t) { t == 0.0 }) {
+    return self
+  }
+  let inverse = self.with_values(y).use_fractions(v, d, 0, 1N)
+  self.optical_result(inverse, from_absorbance=false, percent~)
 }
 
 ///|
@@ -133,25 +1435,107 @@ pub fn transmittance(
   input : Spectrum,
   percent~ : Bool = false,
 ) -> Spectrum raise SpectralError {
-  let scale = if percent { 100.0 } else { 1.0 }
+  if input.values.any(fn(a) { a < 0.0 }) {
+    raise Invalid("physical absorbance must be nonnegative")
+  }
+  if input.optical is Some(origin) &&
+    !origin.from_absorbance &&
+    !origin.incomplete() {
+    let source = origin.input
+    let result = if origin.percent == percent {
+      source
+    } else {
+      // Use the same calibrated full-scale reference as the logarithm.
+      // Multiplying a pre-rounded unit reading directly by 100 can
+      // otherwise make the result greater than 100 percent.
+      let (t, full) = optical_grid(
+        source,
+        if origin.percent {
+          100.0
+        } else {
+          1.0
+        },
+      )
+      let y = Array::make(input.length(), 0.0)
+      for i in 0..<input.length() {
+        if percent {
+          t[i] = t[i] * 100N
+        }
+        y[i] = grid_value(t[i], full, 0)
+        if y[i] == 0.0 {
+          raise Numerical("transmittance underflow")
+        }
+      }
+      let grid = { values: t, divisor: full, exponent: 0, }
+      { ..source.with_values(y), precise: Some(grid), }
+    }
+    return result.optical_result(input, from_absorbance=true, percent~)
+  }
+  // Equal fractional absorbances differ only by exact decimal factors.
+  // Express them on one grid before rounding either transmission unit.
+  let peak = max_abs(input.values)
+  if peak >= 326.0 {
+    raise Numerical("transmittance underflow")
+  }
+  let limit = peak.to_int() + 1
+  let ten = Array::make(limit + 1, 1N)
+  for i in 1..<=limit {
+    ten[i] = ten[i - 1] * 10N
+  }
+  let a = input.sample_grid()
+  let divisor = if a.exponent < 0 {
+    a.divisor << -a.exponent
+  } else {
+    a.divisor
+  }
+  let shift = if a.exponent > 0 { a.exponent } else { 0 }
+  let ln10 = 3N * transmission_ln(2N, 1N) + transmission_ln(5N, 4N)
+  let scale = if percent { 100N } else { 1N }
+  let values = Array::make(input.length(), 0N)
   let y = Array::make(input.length(), 0.0)
   for i in 0..<input.length() {
-    if input.values[i] < 0.0 {
-      raise Invalid("physical absorbance must be nonnegative")
+    let num = if a.values[i] < 0N { 0N } else { a.values[i] << shift }
+    let k = num / divisor
+    if k > BigInt::from_int(limit) {
+      raise Numerical("transmittance underflow")
     }
-    y[i] = checked_result(
-      if percent && input.values[i] >= 2.0 {
-        @math.pow(10.0, 2.0 - input.values[i])
-      } else if percent && input.values[i] < 0.25 {
-        100.0 + 100.0 * @math.expm1(-input.values[i] * @math.ln(10.0))
-      } else {
-        @math.pow(10.0, -input.values[i]) * scale
-      },
-      "transmittance",
-    )
+    let fraction = num - k * divisor
+    let mantissa = transmission_mantissa(fraction, divisor, ln10)
+    values[i] = mantissa * ten[limit - k.to_int()] * scale
+    y[i] = grid_value(values[i], ten[limit], -192)
     if y[i] == 0.0 {
       raise Numerical("transmittance underflow")
     }
   }
-  spectrum(input.axis, y)
+  let grid : SampleGrid = { values, divisor: ten[limit], exponent: -192, }
+  let result = { ..spectrum(input.axis, y), precise: Some(grid), }
+  result.optical_result(input, from_absorbance=true, percent~)
+}
+
+///|
+// 10^(-f), 0 <= f < 1. Reduce the argument by 16 and then square four
+// times. The alternating terms of exp(-x), x < 0.144, fall below the
+// 192-bit unit before term 40. Fraction zero gives exactly one.
+fn transmission_mantissa(
+  fraction : BigInt,
+  divisor : BigInt,
+  ln10 : BigInt,
+) -> BigInt {
+  let mut term = 1N << 192
+  if fraction.is_zero() {
+    return term
+  }
+  let x = fraction * ln10 / (divisor << 4)
+  let mut sum = term
+  for i in 1..<=40 {
+    term = ((term * x) >> 192) / BigInt::from_int(i)
+    if term.is_zero() {
+      break
+    }
+    sum = if i % 2 == 1 { sum - term } else { sum + term }
+  }
+  for _ in 0..<4 {
+    sum = (sum * sum) >> 192
+  }
+  sum
 }

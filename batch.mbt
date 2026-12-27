@@ -6,6 +6,198 @@ pub(all) struct BatchSummary {
 }
 
 ///|
+// Inputs have already passed the batch budget and same-axis checks. Add
+// one spectrum at a time; never allocate an entire matrix of BigInts.
+fn batch_mean(
+  batch : Array[Spectrum],
+  deviations? : Array[Double],
+) -> Spectrum raise SpectralError {
+  let n = batch[0].length()
+  let sums = Array::make(n, 0N)
+  let squares = if deviations is Some(_) { Array::make(n, 0N) } else { [] }
+  let mut unit = 0
+  let mut divisor = 1N
+  for sample in batch {
+    let g = sample.sample_grid()
+    guard common_divisor(divisor, g.divisor) is Some(next) else {
+      return channel_means(batch, deviations?)
+    }
+    let e = if g.exponent < unit { g.exponent } else { unit }
+    let old = (next / divisor) << (unit - e)
+    let add = (next / g.divisor) << (g.exponent - e)
+    let old_square = old * old
+    for i in 0..<n {
+      let term = g.values[i] * add
+      sums[i] = sums[i] * old + term
+      if deviations is Some(_) {
+        squares[i] = squares[i] * old_square + term * term
+      }
+    }
+    unit = e
+    divisor = next
+  }
+  let count = BigInt::from_int(batch.length())
+  divisor = divisor * count
+  let average = Array::make(n, 0.0)
+  for i in 0..<n {
+    average[i] = grid_value(sums[i], divisor, unit)
+    if deviations is Some(out) {
+      out[i] = channel_deviation(sums[i], squares[i], count, divisor, unit)
+    }
+  }
+  let result = spectrum(batch[0].axis, average)
+  { ..result, precise: Some({ values: sums, divisor, exponent: unit, }), }
+}
+
+///|
+// Independent grids can overflow the global denominator budget even when
+// corresponding channels have small exact fractions. Cancel per sample
+// first and accumulate each channel separately, keeping O(n) storage.
+// An overflowing channel alone falls back to the stored observations.
+fn channel_means(
+  batch : Array[Spectrum],
+  deviations? : Array[Double],
+) -> Spectrum raise SpectralError {
+  let n = batch[0].length()
+  let sums = Array::make(n, 0N)
+  let squares = if deviations is Some(_) { Array::make(n, 0N) } else { [] }
+  let denominators = Array::make(n, 1N)
+  let mut unit = 0
+  for sample in batch {
+    let g = sample.sample_grid()
+    let e = if g.exponent < unit { g.exponent } else { unit }
+    for i in 0..<n {
+      let d = denominators[i]
+      if d.is_zero() {
+        continue
+      }
+      let v = g.values[i]
+      let cancel = grid_gcd(v.abs(), g.divisor)
+      let denom = g.divisor / cancel
+      guard common_divisor(d, denom) is Some(next) else {
+        denominators[i] = 0N
+        continue
+      }
+      let old = (next / d) << (unit - e)
+      let term = (v / cancel * (next / denom)) << (g.exponent - e)
+      sums[i] = sums[i] * old + term
+      if deviations is Some(_) {
+        squares[i] = squares[i] * old * old + term * term
+      }
+      denominators[i] = next
+    }
+    unit = e
+  }
+  let count = BigInt::from_int(batch.length())
+  let average = Array::make(n, 0.0)
+  for i in 0..<n {
+    if denominators[i].is_zero() {
+      let channel = batch.map(fn(s) { s.values[i] })
+      average[i] = mean(channel)
+      if deviations is Some(out) {
+        out[i] = sample_deviation(channel)
+      }
+      continue
+    }
+    let d = denominators[i] * count
+    if deviations is Some(out) {
+      out[i] = channel_deviation(sums[i], squares[i], count, d, unit)
+    }
+    let cancel = grid_gcd(sums[i].abs(), d)
+    sums[i] = sums[i] / cancel
+    denominators[i] = d / cancel
+    average[i] = grid_value(sums[i], denominators[i], unit)
+  }
+  let result = spectrum(batch[0].axis, average)
+  result.retain_fractions(sums, denominators, unit)
+}
+
+///|
+// The mean's denominator includes n. Use exactly the same unrounded
+// samples for the sample variance: n*(n*sum(y^2)-sum(y)^2)/(n-1).
+// Scale by an even binary exponent before sqrt to avoid both overflow
+// and underflow; restore the physical units only at the end.
+fn channel_deviation(
+  sum : BigInt,
+  squares : BigInt,
+  n : BigInt,
+  denominator : BigInt,
+  unit : Int32,
+) -> Double raise SpectralError {
+  let v = n * squares - sum * sum
+  if v.is_zero() {
+    return 0.0
+  }
+  let power = v.bit_length() / 2 - denominator.bit_length()
+  let scaled = grid_value(
+    n * v,
+    (n - 1N) * denominator * denominator,
+    -2 * power,
+  )
+  let (m, e) = binary_parts(scaled.sqrt())
+  grid_value(BigInt::from_uint64(m), 1N, e + power + unit)
+}
+
+///|
+// The arithmetic mean of absorbances corresponds to a geometric mean
+// of transmissions. Work in fractions of full scale (possibly mixed
+// units). Never average the cached transmissions arithmetically.
+fn Spectrum::mean_inverse(
+  self : Spectrum,
+  batch : Array[Spectrum],
+) -> Spectrum raise SpectralError {
+  guard batch[0].optical is Some(first) else { return self }
+  // Averaging repeated copies is the identity in either direction. Check
+  // exact grids, not rounded doubles, before reusing an inverse.
+  let initial = first.input.sample_grid()
+  let mut identical = true
+  let mut bounded = true
+  let products = Array::make(self.length(), 1N)
+  let mut scale = 1N
+  for sample in batch {
+    guard sample.optical is Some(src) &&
+      src.from_absorbance == first.from_absorbance else {
+      return self
+    }
+    if identical {
+      let g = src.input.sample_grid()
+      identical = first.percent == src.percent &&
+        initial.exponent == g.exponent &&
+        initial.divisor == g.divisor &&
+        initial.values == g.values
+    }
+    if first.from_absorbance || !bounded {
+      continue
+    }
+    let unit = if src.percent { 100.0 } else { 1.0 }
+    // A negative residual is allowed before averaging. Check the
+    // physical domain on the mean, not on every member of the batch.
+    let (t, full) = optical_grid(src.input, unit, residuals=true)
+    let mut common = full
+    for v in t {
+      common = optical_gcd(common, v)
+    }
+    let factor = full / common
+    if scale.bit_length() + factor.bit_length() > 4097 {
+      bounded = false
+      continue
+    }
+    scale = scale * factor
+    for i in 0..<products.length() {
+      let value = products[i] * (t[i] / common)
+      products[i] = if value.bit_length() > 4096 { 0N } else { value }
+    }
+  }
+  if identical {
+    return { ..self, optical: Some(first), }
+  }
+  if first.from_absorbance || !bounded || scale.bit_length() > 4096 {
+    return self
+  }
+  self.root_inverse(products, scale, batch.length(), first.percent)
+}
+
+///|
 /// Stable per-channel statistics on an exactly common axis.
 pub fn summarize_batch(
   batch : Array[Spectrum],
@@ -20,18 +212,10 @@ pub fn summarize_batch(
   for input in batch {
     require_same_axis(batch[0], input, 0.0)
   }
-  let average = Array::make(n, 0.0)
-  let channel = Array::make(batch.length(), 0.0)
   let deviations = Array::make(n, 0.0)
-  for i in 0..<n {
-    for k in 0..<batch.length() {
-      channel[k] = batch[k].values[i]
-    }
-    average[i] = mean(channel)
-    deviations[i] = sample_deviation(channel)
-  }
+  let average = batch_mean(batch, deviations~).mean_inverse(batch)
   {
-    mean_spectrum: spectrum(batch[0].axis, average),
+    mean_spectrum: average,
     sample_deviations: deviations,
     count: batch.length(),
   }

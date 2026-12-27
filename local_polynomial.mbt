@@ -17,6 +17,116 @@ fn GridPolynomial::differentiate(
 }
 
 ///|
+// All candidate windows share the same x grid. Compare the physical
+// coefficients exactly, regardless of response units and determinants.
+fn same_projection(a : GridPolynomial, b : GridPolynomial) -> Bool {
+  if a.coefficients.length() != b.coefficients.length() ||
+    (a.coefficients.length() > 1 && a.x_exp != b.x_exp) {
+    return false
+  }
+  let e = if a.y_exp < b.y_exp { a.y_exp } else { b.y_exp }
+  let u = b.denominator << (a.y_exp - e)
+  let v = a.denominator << (b.y_exp - e)
+  for i in 0..<a.coefficients.length() {
+    if a.coefficients[i] * u != b.coefficients[i] * v {
+      return false
+    }
+  }
+  true
+}
+
+///|
+// Affine intensity maps preserve polynomial shape. An exact measured
+// line needs the same protection as a least-squares projection.
+fn Spectrum::shape(self : Spectrum) -> GridPolynomial? {
+  if self.projection is Some(_) {
+    return self.projection
+  }
+  match
+    exact_projection(
+      self.axis,
+      self.values,
+      1,
+      grid_exponent(self.axis),
+      precise?=self.precise,
+    ) {
+    Some(p) if p.coefficients.length() == 2 => Some(p)
+    _ => None
+  }
+}
+
+///|
+// The Whittaker penalty and untransformed SNIP use sample indices, not
+// physical distances. Test the exact projected ordinates, not a tolerance.
+fn Spectrum::straight_in_index(self : Spectrum) -> Bool {
+  if self.projection is None && self.precise is None {
+    return false
+  }
+  let y = self.sample_grid().values
+  let step = y[1] - y[0]
+  for i in 2..<y.length() {
+    if y[i] - y[i - 1] != step {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn GridPolynomial::numerators(
+  self : GridPolynomial,
+  axis : Array[Double],
+) -> Array[BigInt] {
+  axis.map(fn(x) {
+    evaluate_grid(self.coefficients, grid_integer(x, self.x_exp))
+  })
+}
+
+///|
+// Transform the numerator in integer coordinates, before rounding a single
+// output. The caller supplies the denominator and binary unit of the result.
+fn GridPolynomial::mapped(
+  self : GridPolynomial,
+  factor : BigInt,
+  shift : BigInt,
+  denominator : BigInt,
+  y_exp : Int32,
+) -> GridPolynomial {
+  let coefficients = self.coefficients.map(fn(c) { c * factor })
+  coefficients[0] = coefficients[0] + shift
+  { ..self, coefficients, denominator, y_exp, }
+}
+
+///|
+fn GridPolynomial::sample(
+  self : GridPolynomial,
+  axis : Array[Double],
+) -> Spectrum raise SpectralError {
+  let y = Array::make(axis.length(), 0.0)
+  for i in 0..<axis.length() {
+    y[i] = grid_value(
+      evaluate_grid(self.coefficients, grid_integer(axis[i], self.x_exp)),
+      self.denominator,
+      self.y_exp,
+    )
+  }
+  let result = spectrum(axis, y)
+  if self.coefficients.length() <= 2 || y.any(fn(v) { v != y[0] }) {
+    return { ..result, projection: Some(self), }
+  }
+  // A nonlinear curve may coincide at all retained coordinates. Keep
+  // measured numerators, not derivatives of a discarded curve.
+  {
+    ..result,
+    precise: Some({
+      values: self.numerators(axis),
+      divisor: self.denominator,
+      exponent: self.y_exp,
+    }),
+  }
+}
+
+///|
 /// Local polynomial smoothing and derivatives on physical coordinates.
 /// Uniform grids reproduce Savitzky-Golay mode=interp; irregular grids use
 /// an actual local fit. At edges a complete shifted window is fitted.
@@ -39,59 +149,82 @@ pub fn local_polynomial(
   // Every window below must still pass QR and rank validation. Only a
   // certified polynomial can replace its numerical projections. Carry it
   // across adjacent local fits to avoid differentiating rounding noise.
+  let xe = grid_exponent(input.axis)
+  let precise = if input.projection is Some(p) &&
+    p.coefficients.length() > degree + 1 {
+    Some(input.sample_grid())
+  } else {
+    input.precise
+  }
   let model = match input.projection {
     Some(p) if p.coefficients.length() <= degree + 1 => input.projection
-    _ =>
-      exact_projection(
-        input.axis,
-        input.values,
-        degree,
-        grid_exponent(input.axis),
-      )
+    _ => exact_projection(input.axis, input.values, degree, xe, precise?)
   }
+  // With noisy data a full-spectrum window still produces one exact
+  // least-squares polynomial. Overlapping windows may also agree.
+  let mut shared : GridPolynomial? = None
+  // Keep individual predictions, not a fitted curve spanning unrelated
+  // windows. Even dissimilar windows can yield exactly collinear points.
+  let points : Array[GridPolynomial?] = Array::make(n, None)
   let half = window / 2
   let output = Array::make(n, 0.0)
-  let mut start = 0
-  // Edge positions share the same complete window. Fit each distinct
-  // window once, including when it needs exact moment arithmetic.
-  while start + window <= n {
+  // A fitted value can be constant on just a subinterval (e.g. before
+  // Crop + RangeNormalize). Resolve each window independently. Never use
+  // the total range or an epsilon to decide whether a peak is real.
+  for start in 0..<=(n - window) {
     let x = Array::makei(window, fn(k) { input.axis[start + k] })
     let y = Array::makei(window, fn(k) { input.values[start + k] })
-    let fit = fit_checked(x, y, degree, model is None)
-    if model is None {
+    ignore(check_design(x, y, degree))
+    if model is None && !(derivative == 0 && degree + 1 == window) {
       let left = if start == 0 { 0 } else { start + half }
       let right = if start + window == n { n } else { start + half + 1 }
+      let unit = if start == 0 || shared is Some(_) || !input.lines.is_empty() {
+        xe
+      } else {
+        grid_exponent(x)
+      }
+      let fit = match input.projected_band(start, start + window - 1) {
+        Some(p) if p.coefficients.length() <= degree + 1 => p
+        _ => moment_fit(x, y, degree, unit, precise?, start~)
+      }
+      let poly = fit.differentiate(derivative)
+      if start == 0 {
+        shared = Some(poly)
+      } else if shared is Some(first) && !same_projection(first, poly) {
+        shared = None
+      }
       for i in left..<right {
-        output[i] = fit.evaluate(input.axis[i], derivative~)
+        points[i] = Some(poly)
+        let t = grid_integer(input.axis[i], poly.x_exp)
+        output[i] = grid_value(
+          evaluate_grid(poly.coefficients, t),
+          poly.denominator,
+          poly.y_exp,
+        )
       }
     }
-    start = start + 1
   }
-  guard model is Some(poly) else { return input.with_values(output) }
-  if derivative == 0 {
+  // A square full-rank fit interpolates every observation. Preserve the
+  // actual samples (and their inverse) only after all rank checks pass.
+  if derivative == 0 && degree + 1 == window {
     return input
   }
-  let derived = poly.differentiate(derivative)
-  if derived.coefficients.length() == 1 {
-    output.fill(
-      grid_value(derived.coefficients[0], derived.denominator, derived.y_exp),
-    )
-  } else {
-    for i in 0..<n {
-      let x = grid_integer(input.axis[i], derived.x_exp)
-      output[i] = grid_value(
-        evaluate_grid(derived.coefficients, x),
-        derived.denominator,
-        derived.y_exp,
-      )
+  guard model is Some(poly) else {
+    let result = input.with_values(output)
+    if shared is Some(_) && output.any(fn(y) { y != output[0] }) {
+      return { ..result, projection: shared, }
+    }
+    return result.retain_grid(points)
+  }
+  if derivative == 0 {
+    return if poly.coefficients.length() > 1 {
+      { ..input, projection: Some(poly), precise: None, lines: [], }
+    } else {
+      input
     }
   }
-  let result = input.with_values(output)
-  if output.any(fn(y) { y != output[0] }) {
-    { ..result, projection: Some(derived), }
-  } else {
-    result
-  }
+  let derived = poly.differentiate(derivative)
+  derived.sample(input.axis)
 }
 
 ///|
@@ -100,10 +233,29 @@ pub fn median_filter(
   input : Spectrum,
   window~ : Int32 = 5,
 ) -> Spectrum raise SpectralError {
+  let result = median_values(input, window)
+  guard input.optical is Some(origin) && !origin.incomplete() else {
+    return result
+  }
+  // The middle order statistic of an odd window commutes with both
+  // increasing and decreasing pointwise maps, including at shifted edges.
+  let source = median_values(origin.input, window)
+  { ..result, optical: Some({ ..origin, input: source, }), }
+}
+
+///|
+fn median_values(
+  input : Spectrum,
+  window : Int32,
+) -> Spectrum raise SpectralError {
   if window < 3 || window > 101 || window % 2 == 0 || window > input.length() {
     raise Invalid("median window must be odd, 3..101, and <= sample count")
   }
+  // An odd median selects an actual sample. Select on its original grid
+  // and keep that numerator, not the source curve (edges can be flat).
+  let grid = input.sample_grid()
   let output = Array::make(input.length(), 0.0)
+  let selected = Array::make(input.length(), 0N)
   for i in 0..<input.length() {
     let mut start = i - window / 2
     if start < 0 {
@@ -112,8 +264,15 @@ pub fn median_filter(
     if start + window > input.length() {
       start = input.length() - window
     }
-    let values = Array::makei(window, fn(j) { input.values[start + j] })
-    output[i] = quantile(values, 0.5)
+    let values = Array::makei(window, fn(j) { grid.values[start + j] })
+    values.sort()
+    let mid = values[window / 2]
+    selected[i] = mid
+    output[i] = grid_value(mid, grid.divisor, grid.exponent)
   }
-  spectrum(input.axis, output)
+  let result = input.with_values(output)
+  if input.projection is None && input.precise is None {
+    return result
+  }
+  { ..result, precise: Some({ ..grid, values: selected, }), }
 }

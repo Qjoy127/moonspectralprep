@@ -6,11 +6,27 @@ pub(all) suberror SpectralError {
 }
 
 ///|
+// The immediate inverse of an optical map can use the actual input rather
+// than re-evaluating a transcendental function on rounded observations.
+// Only a single source is retained; it never carries another source.
+priv struct OpticalSource {
+  input : Spectrum
+  from_absorbance : Bool
+  percent : Bool
+}
+
+///|
 /// Owned arrays; construction rejects nonfinite samples and unordered axes.
 struct Spectrum {
-  // Only retained by successive local derivatives. Construction, decoding
+  optical : OpticalSource?
+  // Kept only through operations that preserve the model. Construction, decoding
   // and replacement of measurements always start from the supplied values.
   projection : GridPolynomial?
+  // Common unrounded response grid after affine maps of arbitrary data.
+  precise : SampleGrid?
+  // One certificate per *interval* when only part of a resampled spectrum
+  // is straight. None at an interval spanning a change of slope.
+  lines : Array[GridPolynomial?]
   axis : Array[Double]
   values : Array[Double]
 }
@@ -85,7 +101,14 @@ pub fn spectrum(
       raise Invalid("axis must be strictly increasing")
     }
   }
-  { axis: axis.copy(), values: values.copy(), projection: None, }
+  {
+    optical: None,
+    axis: axis.copy(),
+    values: values.copy(),
+    projection: None,
+    precise: None,
+    lines: [],
+  }
 }
 
 ///|

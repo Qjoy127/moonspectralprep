@@ -90,9 +90,29 @@ pub fn integrate_band(
   axis.push(right)
   measured.push(input.values[hi])
   let xe = grid_exponent([..axis, input.axis[lo], input.axis[hi]])
-  let ye = grid_exponent(measured)
+  // Use unrounded ordinates only at the knots. Even for a curved fit,
+  // partial segments remain linear; never integrate the fitted curve.
+  let model = input.projected_band(lo, hi)
+  let (ye, divisor) = match model {
+    Some(p) => (p.y_exp, p.denominator)
+    None =>
+      match input.precise {
+        Some(g) => (g.exponent, g.divisor)
+        None => (grid_exponent(measured), 1N)
+      }
+  }
   let x = fn(i : Int32) { grid_integer(input.axis[i], xe) }
-  let y = fn(i : Int32) { grid_integer(input.values[i], ye) }
+  let y = fn(i : Int32) {
+    match model {
+      Some(p) =>
+        evaluate_grid(p.coefficients, grid_integer(input.axis[i], p.x_exp))
+      None =>
+        match input.precise {
+          Some(g) => g.values[i]
+          None => grid_integer(input.values[i], ye)
+        }
+    }
+  }
   let a = grid_integer(left, xe)
   let b = grid_integer(right, xe)
   let endpoint = fn(i : Int32, t : BigInt) {
@@ -109,7 +129,7 @@ pub fn integrate_band(
   let l = ln * rd
   let r = rn * ld
   let common = ld * rd
-  let denom = if remove_chord { common * (b - a) } else { common }
+  let denom = divisor * (if remove_chord { common * (b - a) } else { common })
   let positive : PositiveMoments = { weight: 0N, moment: 0N, shift: 0, }
   let mut previous_x = a
   let mut previous_y = if remove_chord { 0N } else { l }

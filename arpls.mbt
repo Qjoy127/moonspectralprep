@@ -6,25 +6,27 @@ pub fn arpls(
   input : Spectrum,
   options~ : IterationOptions = iteration_options(),
 ) -> BaselineResult raise SpectralError {
+  let (fit, _) = arpls_fit(input, options)
+  fit
+}
+
+///|
+fn arpls_fit(
+  input : Spectrum,
+  options : IterationOptions,
+) -> (BaselineResult, SampleGrid?) raise SpectralError {
   validate_iteration_options(options)
   let y = input.values
-  let data = penalty_data(y)
+  let data = penalty_data(y, precise=input.sample_grid())
   let mut weights = Array::make(y.length(), 1.0)
   for iteration in 1..<=options.max_iterations {
-    // D2 ignores both offset and linear drift. Use the departures from
-    // that trend, not the size of the raw signal, to assess roundoff.
-    let (baseline, residual) = data.solve(weights, options.lambda)
-    let signal_scale = data.scale
-    let negatives : Array[Double] = []
-    for value in residual {
-      if value < 0.0 {
-        negatives.push(value)
-      }
-    }
-    let residual_scale = scaled_rms(residual)
-    if residual_scale <= 8.0 * 2.220446049250313e-16 * signal_scale {
+    let (baseline, residual) = data.iteration_fit(weights, options.lambda)
+    let update = data.scaled_update.unwrap_or(residual)
+    let residual_scale = scaled_rms(update)
+    if residual_scale == 0.0 {
       return data.result(baseline, residual, weights, iteration, true, 0.0)
     }
+    let negatives = data.negative_samples(update)
     if negatives.length() < 2 {
       return data.result(baseline, residual, weights, iteration, false, 1.0)
     }
@@ -34,7 +36,7 @@ pub fn arpls(
     }
     let threshold = 2.0 * deviation - mean(negatives)
     let next = Array::makei(y.length(), fn(i) {
-      let exponent = 2.0 * (residual[i] - threshold) / deviation
+      let exponent = 2.0 * (update[i] - threshold) / deviation
       if exponent >= 40.0 {
         1.0e-8
       } else if exponent <= -40.0 {

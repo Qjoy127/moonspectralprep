@@ -1,7 +1,7 @@
 ///|
 // Degree is bounded by eight. Represent coefficients in integer coordinates
-// with a shared positive denominator. Only an exact interpolation of all
-// selected points can be carried between derivative stages.
+// with a shared positive denominator. Only a common polynomial can be
+// carried across successive local fits without rounding the samples.
 priv struct GridPolynomial {
   coefficients : Array[BigInt]
   denominator : BigInt
@@ -24,16 +24,26 @@ fn exact_projection(
   values : Array[Double],
   degree : Int32,
   x_exp : Int32,
+  precise? : SampleGrid,
 ) -> GridPolynomial? {
-  let y_exp = grid_exponent(values)
+  let y_exp = match precise {
+    Some(g) => g.exponent
+    None => grid_exponent(values)
+  }
+  let value = fn(i : Int32) {
+    match precise {
+      Some(g) => g.values[i]
+      None => grid_integer(values[i], y_exp)
+    }
+  }
   let c = Array::make(degree + 1, 0N)
-  c[0] = grid_integer(values[0], y_exp)
+  c[0] = value(0)
   let mut denom = 1N
   // A Newton update adds a multiple of the product of previous factors.
   // Build the product only on a mismatch, never for a noisy full spectrum.
   for i in 1..<axis.length() {
     let x = grid_integer(axis[i], x_exp)
-    let residual = grid_integer(values[i], y_exp) * denom - evaluate_grid(c, x)
+    let residual = value(i) * denom - evaluate_grid(c, x)
     if residual.is_zero() {
       continue
     }
@@ -58,6 +68,9 @@ fn exact_projection(
   }
   while c.length() > 1 && c[c.length() - 1].is_zero() {
     ignore(c.pop())
+  }
+  if precise is Some(g) {
+    denom = denom * g.divisor
   }
   Some({ coefficients: c, denominator: denom, x_exp, y_exp, })
 }
@@ -116,6 +129,18 @@ pub fn masked_polynomial_baseline(
   selected : Array[Bool],
   degree~ : Int32 = 2,
 ) -> BaselineResult raise SpectralError {
+  let (fit, _) = masked_fit(input, selected, degree)
+  fit
+}
+
+///|
+// The public result owns rounded arrays. A continuing pipeline can also
+// consume the exact residuals already computed during subtraction.
+fn masked_fit(
+  input : Spectrum,
+  selected : Array[Bool],
+  degree : Int32,
+) -> (BaselineResult, SampleGrid?) raise SpectralError {
   if selected.length() != input.length() {
     raise Invalid("background mask length differs")
   }
@@ -127,13 +152,62 @@ pub fn masked_polynomial_baseline(
       values.push(input.values[i])
     }
   }
-  let fit = fit_polynomial(axis, values, degree)
-  let baseline = Array::make(input.length(), 0.0)
-  for i in 0..<input.length() {
-    baseline[i] = fit.evaluate(input.axis[i])
-  }
+  // Retain the normal validation and QR rank checks. Use the entire query
+  // grid for the fit so even unselected, off-knot coordinates are exact.
+  ignore(check_design(axis, values, degree))
   let weights = selected.map(fn(v) { if v { 1.0 } else { 0.0 } })
-  baseline_result(input.values, baseline, weights, 1, true, 0.0)
+  // A full-rank restriction of an already fitted polynomial recovers
+  // that same polynomial, even for a sparse background mask.
+  if input.projection is Some(p) && p.coefficients.length() <= degree + 1 {
+    return (
+      baseline_result(input.values, input.values.copy(), weights, 1, true, 0.0),
+      None,
+    )
+  }
+  let xe = grid_exponent(input.axis)
+  // Fit and subtract in the same response units. Only divide by the
+  // calibration denominator when returning background and residual.
+  let grid = input.sample_grid()
+  let poly = if input.precise is Some(_) || input.projection is Some(_) {
+    let chosen = []
+    for i in 0..<selected.length() {
+      if selected[i] {
+        chosen.push(grid.values[i])
+      }
+    }
+    moment_fit(axis, values, degree, xe, precise={
+      ..grid,
+      values: chosen,
+      divisor: 1N,
+    })
+  } else {
+    fit_grid(axis, values, degree, xe)
+  }
+  let ye = grid.exponent
+  let e = if ye < poly.y_exp { ye } else { poly.y_exp }
+  let baseline = Array::make(input.length(), 0.0)
+  let residual = Array::make(input.length(), 0.0)
+  let divisor = poly.denominator * grid.divisor
+  let exact = Array::make(input.length(), 0N)
+  for i in 0..<input.length() {
+    let t = grid_integer(input.axis[i], xe)
+    let fitted = evaluate_grid(poly.coefficients, t) << (poly.y_exp - e)
+    let measured = (grid.values[i] << (ye - e)) * poly.denominator
+    // Round independently: a peak can be smaller than one background ulp.
+    exact[i] = measured - fitted
+    baseline[i] = grid_value(fitted, divisor, e)
+    residual[i] = grid_value(exact[i], divisor, e)
+  }
+  let fit = baseline_result(
+    input.values,
+    baseline,
+    weights,
+    1,
+    true,
+    0.0,
+    residual~,
+  )
+  (fit, Some({ values: exact, divisor, exponent: e, }))
 }
 
 ///|
@@ -164,8 +238,21 @@ pub fn interval_mask(
 }
 
 ///|
+fn fit_grid(
+  axis : Array[Double],
+  values : Array[Double],
+  degree : Int32,
+  xe : Int32,
+) -> GridPolynomial raise SpectralError {
+  match exact_projection(axis, values, degree, xe) {
+    Some(p) => p
+    None => moment_fit(axis, values, degree, xe)
+  }
+}
+
+///|
 // An unresolved coefficient cannot be rounded to zero by tolerance: a
-// downstream normalization may amplify it. On that path only, solve the
+// downstream normalization may amplify it. For sensitive results solve the
 // small integer moment system exactly. Each leading minor is positive for
 // a full-rank Vandermonde matrix. Bareiss division is exact at every step.
 fn moment_fit(
@@ -173,13 +260,21 @@ fn moment_fit(
   values : Array[Double],
   degree : Int32,
   xe : Int32,
+  precise? : SampleGrid,
+  start~ : Int32 = 0,
 ) -> GridPolynomial raise SpectralError {
-  let ye = grid_exponent(values)
+  let ye = match precise {
+    Some(g) => g.exponent
+    None => grid_exponent(values)
+  }
   let moments = Array::make(2 * degree + 1, 0N)
   let target = Array::make(degree + 1, 0N)
   for i in 0..<axis.length() {
     let x = grid_integer(axis[i], xe)
-    let y = grid_integer(values[i], ye)
+    let y = match precise {
+      Some(g) => g.values[start + i]
+      None => grid_integer(values[i], ye)
+    }
     let mut power = 1N
     for j in 0..<moments.length() {
       moments[j] = moments[j] + power
@@ -222,5 +317,9 @@ fn moment_fit(
   while c.length() > 1 && c[c.length() - 1].is_zero() {
     ignore(c.pop())
   }
-  { coefficients: c, denominator, x_exp: xe, y_exp: ye, }
+  let divisor = match precise {
+    Some(g) => g.divisor
+    None => 1N
+  }
+  { coefficients: c, denominator: denominator * divisor, x_exp: xe, y_exp: ye, }
 }

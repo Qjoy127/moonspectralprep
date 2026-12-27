@@ -91,3 +91,302 @@ fn grid_value(
     result
   }
 }
+
+///|
+// Unlike a polynomial, this representation imposes no shape on data.
+// Keep a common denominator through calibration, normalization and MSC.
+priv struct SampleGrid {
+  values : Array[BigInt]
+  exponent : Int32
+  divisor : BigInt
+}
+
+///|
+fn Spectrum::sample_grid(self : Spectrum) -> SampleGrid {
+  if self.projection is Some(p) {
+    return {
+      values: p.numerators(self.axis),
+      exponent: p.y_exp,
+      divisor: p.denominator,
+    }
+  }
+  if self.precise is Some(g) {
+    return g
+  }
+  let e = grid_exponent(self.values)
+  {
+    values: self.values.map(fn(y) { grid_integer(y, e) }),
+    exponent: e,
+    divisor: 1N,
+  }
+}
+
+///|
+// Limit a shared response grid when combining varying source fractions.
+fn common_divisor(left : BigInt, right : BigInt) -> BigInt? {
+  if left == right {
+    return Some(left)
+  }
+  let a = grid_gcd(left, right)
+  let lcm = left / a * right
+  if lcm.bit_length() > 4096 {
+    None
+  } else {
+    Some(lcm)
+  }
+}
+
+///|
+fn grid_gcd(left : BigInt, right : BigInt) -> BigInt {
+  let mut a = left
+  let mut b = right
+  while !b.is_zero() {
+    let r = a % b
+    a = b
+    b = r
+  }
+  a
+}
+
+///|
+// Select exact fractions in increasing bit-width groups. Take a whole
+// group or none of it; a distant mesh or a reversal cannot choose winners
+// by traversal order. The number of groups is bounded independently of
+// sample count. A zero denominator marks a channel whose exact sum did
+// not fit. It and any other excluded fractions retain the stored Double.
+fn Spectrum::use_fractions(
+  self : Spectrum,
+  values : Array[BigInt],
+  denominators : Array[BigInt],
+  unit : Int32,
+  reserved : BigInt,
+) -> Spectrum {
+  let groups : Array[BigInt?] = Array::make(4097, Some(1N))
+  for d in denominators {
+    let k = d.bit_length()
+    if k > 4096 || d <= 1N {
+      continue
+    }
+    if groups[k] is Some(g) {
+      groups[k] = common_divisor(g, d)
+    }
+  }
+  let mut divisor = reserved
+  for group in groups {
+    guard group is Some(d) && d != 1N else { continue }
+    if common_divisor(divisor, d) is Some(next) {
+      divisor = next
+    }
+  }
+  let e = grid_exponent(self.values)
+  let exponent = if e < unit { e } else { unit }
+  for i in 0..<values.length() {
+    let d = denominators[i]
+    values[i] = if !d.is_zero() && (divisor % d).is_zero() {
+      (values[i] * (divisor / d)) << (unit - exponent)
+    } else {
+      grid_integer(self.values[i], exponent) * divisor
+    }
+  }
+  { ..self, precise: Some({ values, divisor, exponent, }), lines: [], }
+}
+
+///|
+// On a dense irregular target even the relative spans of the straight
+// runs can have incompatible denominators. Reserve one coordinate span
+// of guard bits so rounding a slope *once* still leaves at least 128
+// guard bits at the far end. Never round all the interior points apart.
+fn Spectrum::compact_runs(
+  self : Spectrum,
+  source_unit : Int32,
+  values : Array[BigInt],
+  denominators : Array[BigInt],
+  runs : Array[(Int32, Int32)],
+) -> Spectrum {
+  let n = self.length()
+  let xe = grid_exponent(self.axis)
+  let coordinate = fn(i : Int32) { grid_integer(self.axis[i], xe) }
+  let guard_bits = 128 + (coordinate(n - 1) - coordinate(0)).bit_length()
+  let unit = source_unit - guard_bits
+  for i in 0..<n {
+    values[i] = values[i] << guard_bits
+  }
+  let nearest = fn(v : BigInt, d : BigInt) {
+    let a = (v.abs() + d / 2N) / d
+    if v < 0N {
+      -a
+    } else {
+      a
+    }
+  }
+  let mut divisor = 1N
+  for run in runs {
+    let (left, last) = run
+    // At a shared knot, reuse the endpoint already committed by the
+    // preceding interval; it is common to both physical lines.
+    let a = nearest(values[left], denominators[left])
+    let dy = nearest(values[last], denominators[last]) - a
+    let x0 = coordinate(left)
+    let dx = coordinate(last) - x0
+    let g = grid_gcd(dy.abs(), dx)
+    let base = dx / g
+    let mut factor = base
+    for i in (left + 1)..<last {
+      factor = grid_gcd(factor, coordinate(i) - x0)
+      if factor == 1N {
+        break
+      }
+    }
+    let reduced = base / factor
+    let (d, slope, stride, next) = match common_divisor(divisor, reduced) {
+      Some(next) =>
+        // For a uniform mesh this denominator divides the run length.
+        (reduced, dy / g, factor, next)
+      None => (1N, nearest(dy, dx), 1N, divisor)
+    }
+    let sample = fn(i : Int32) { a * d + (coordinate(i) - x0) / stride * slope }
+    // A tie must not change even one of the publicly visible samples.
+    let mut consistent = true
+    for i in left..<=last {
+      let same = try grid_value(sample(i), d, unit) == self.values[i] catch {
+        _ => false
+      }
+      if !same {
+        consistent = false
+        break
+      }
+    }
+    if consistent {
+      for i in left..<=last {
+        values[i] = sample(i)
+        denominators[i] = d
+      }
+      divisor = next
+    }
+  }
+  self.use_fractions(values, denominators, unit, divisor)
+}
+
+///|
+// Distinct interpolation intervals and fits can have unrelated denominators
+// where the actual predictions are simple fractions. Reduce each value
+// at its own knot first. Select the common grid in order of increasing
+// denominator width, not in axis order: reversing the spectrum must not change
+// which predictions survive a distant, ill-scaled window. Never attach
+// a higher-degree fit across knots: resampling stays piecewise linear.
+fn Spectrum::retain_predictions(
+  self : Spectrum,
+  points : Array[GridPolynomial?],
+) -> Spectrum {
+  let mut unit = grid_exponent(self.values)
+  for point in points {
+    if point is Some(p) && p.y_exp < unit {
+      unit = p.y_exp
+    }
+  }
+  let n = self.length()
+  let values = Array::make(n, 0N)
+  let denominators = Array::make(n, 1N)
+  for i in 0..<n {
+    guard points[i] is Some(p) else {
+      values[i] = grid_integer(self.values[i], unit)
+      continue
+    }
+    let t = grid_integer(self.axis[i], p.x_exp)
+    let v = evaluate_grid(p.coefficients, t) << (p.y_exp - unit)
+    let g = grid_gcd(v.abs(), p.denominator)
+    values[i] = v / g
+    denominators[i] = p.denominator / g
+  }
+  self.retain_fractions(values, denominators, unit)
+}
+
+///|
+// Find straight runs from the unrounded ordinates themselves. This also
+// works for averages of independently aligned spectra and overlapping
+// fits, where there is no single source segment to inherit. Compare
+// adjacent slopes by cancelling their shared middle denominator.
+fn Spectrum::retain_fractions(
+  self : Spectrum,
+  values : Array[BigInt],
+  denominators : Array[BigInt],
+  unit : Int32,
+) -> Spectrum {
+  let n = self.length()
+  let xe = grid_exponent(self.axis)
+  let runs : Array[(Int32, Int32)] = []
+  let mut left = 0
+  let mut previous = 0N
+  let mut width = 0N
+  let mut x = grid_integer(self.axis[0], xe)
+  for i in 1..<n {
+    let t = grid_integer(self.axis[i], xe)
+    let dx = t - x
+    let dy = values[i] * denominators[i - 1] - values[i - 1] * denominators[i]
+    if i > 1 &&
+      (
+        denominators[i - 2].is_zero() ||
+        denominators[i - 1].is_zero() ||
+        denominators[i].is_zero() ||
+        previous * dx * denominators[i] != dy * width * denominators[i - 2]
+      ) {
+      if i - 1 > left + 1 {
+        runs.push((left, i - 1))
+      }
+      left = i - 1
+    }
+    previous = dy
+    width = dx
+    x = t
+  }
+  if n - 1 > left + 1 {
+    runs.push((left, n - 1))
+  }
+  // Reserve complete straight runs before admitting unrelated knots.
+  let mut divisor = 1N
+  for run in runs {
+    let (lo, hi) = run
+    for i in lo..<=hi {
+      guard common_divisor(divisor, denominators[i]) is Some(next) else {
+        return self.compact_runs(unit, values, denominators, runs)
+      }
+      divisor = next
+    }
+  }
+  self.use_fractions(values, denominators, unit, divisor)
+}
+
+///|
+// Each interpolation segment can have a different denominator. Retain
+// the exact values on a common grid when its size is bounded. For a very
+// irregular mesh the LCM can grow without limit; in that case reduce
+// the actual ordinates before choosing a bounded shared denominator.
+fn Spectrum::retain_grid(
+  self : Spectrum,
+  points : Array[GridPolynomial?],
+) -> Spectrum {
+  let mut unit = grid_exponent(self.values)
+  let mut divisor = 1N
+  for point in points {
+    if point is Some(p) {
+      if p.y_exp < unit {
+        unit = p.y_exp
+      }
+      guard common_divisor(divisor, p.denominator) is Some(next) else {
+        return self.retain_predictions(points)
+      }
+      divisor = next
+    }
+  }
+  let values = Array::makei(self.length(), fn(i) {
+    match points[i] {
+      Some(p) => {
+        let t = grid_integer(self.axis[i], p.x_exp)
+        let y = evaluate_grid(p.coefficients, t)
+        (y << (p.y_exp - unit)) * (divisor / p.denominator)
+      }
+      None => grid_integer(self.values[i], unit) * divisor
+    }
+  })
+  { ..self, precise: Some({ values, exponent: unit, divisor, }), lines: [], }
+}
