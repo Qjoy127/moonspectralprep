@@ -245,7 +245,11 @@ pub fn median_filter(
   }
   // The middle order statistic of an odd window commutes with both
   // increasing and decreasing pointwise maps, including at shifted edges.
-  let source = median_filter(origin.input, window~)
+  let source = if origin.from_absorbance && input.values.any(t => t <= 0.0) {
+    median_values(origin.input, window, transmission=input)
+  } else {
+    median_filter(origin.input, window~)
+  }
   { ..result, optical: Some({ ..origin, input: source, }), }
 }
 
@@ -253,6 +257,7 @@ pub fn median_filter(
 fn median_values(
   input : Spectrum,
   window : Int32,
+  transmission? : Spectrum,
 ) -> Spectrum raise SpectralError {
   if window < 3 || window > 101 || window % 2 == 0 || window > input.length() {
     raise Invalid("median window must be odd, 3..101, and <= sample count")
@@ -270,9 +275,22 @@ fn median_values(
     if start + window > input.length() {
       start = input.length() - window
     }
-    let values = Array::makei(window, fn(j) { grid.values[start + j] })
+    // In increasing absorbance order nonpositive transmissions rank
+    // after every valid sample. Their masked logarithms must not vote.
+    let values = match transmission {
+      None => Array::makei(window, fn(j) { grid.values[start + j] })
+      Some(t) => {
+        let positive = []
+        for j in start..<(start + window) {
+          if t.values[j] > 0.0 {
+            positive.push(grid.values[j])
+          }
+        }
+        positive
+      }
+    }
     values.sort()
-    let mid = values[window / 2]
+    let mid = if values.length() > window / 2 { values[window / 2] } else { 0N }
     selected[i] = mid
     output[i] = grid_value(mid, grid.divisor, grid.exponent)
   }

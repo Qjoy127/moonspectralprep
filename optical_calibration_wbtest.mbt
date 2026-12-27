@@ -242,3 +242,107 @@ test "a measured curve cancels a common calibration before exponentiation" {
     ])
   }
 }
+
+///|
+test "out-of-band dark subtraction cannot erase an untouched absorption peak" {
+  let x = regular_axis(0.0, 6.0, 7)
+  for percent in [false, true] {
+    let full = if percent { 100.0 } else { 1.0 }
+    for e in [4.336808689942018e-19, 1.3877787807814457e-17, 1.0e-80] {
+      let s = spectrum(x, [0.0, 0.0, e, 4.0 * e, 2.0 * e, 0.0, 0.0])
+      let t = transmittance(s, percent~)
+      for dark in [full, 1.5 * full, -full, 0.125 * full] {
+        for first in [true, false] {
+          let bg = Array::make(7, 0.0)
+          bg[if first { 0 } else { 6 }] = dark
+          let z = t.subtract_baseline(bg)
+          if dark != 0.125 * full {
+            assert_true(
+              try absorbance(z, percent~) catch {
+                Invalid(_) => true
+                err => raise err
+              } noraise {
+                _ => false
+              },
+            )
+          }
+          let y = absorbance(crop(z, 1.0, 5.0), percent~)
+          assert_eq(y.values(), [0.0, e, 4.0 * e, 2.0 * e, 0.0])
+          assert_eq(range_normalize(y).values(), [0.0, 0.25, 1.0, 0.5, 0.0])
+        }
+      }
+    }
+  }
+}
+
+///|
+test "corrected dark channels can be replaced but never revived from their old inverse" {
+  let e = 4.336808689942018e-19
+  let x = regular_axis(0.0, 6.0, 7)
+  let t = transmittance(spectrum(x, [0.0, 0.0, e, 0.0, 2.0 * e, 0.0, 0.0]))
+  let dark = t.subtract_baseline([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
+  let fixed = dark.subtract_baseline([0.0, 0.0, 0.0, -0.1, 0.0, 0.0, 0.0])
+  assert_eq(absorbance(fixed).values(), [0.0, 0.0, e, 1.0, 2.0 * e, 0.0, 0.0])
+  let kept = resample(dark, [1.0, 2.0, 4.0, 5.0])
+  assert_eq(absorbance(kept).values(), [0.0, e, 2.0 * e, 0.0])
+  let median = median_filter(dark, window=3)
+  assert_eq(absorbance(median).values(), [
+    0.0,
+    0.0,
+    e,
+    2.0 * e,
+    2.0 * e,
+    0.0,
+    0.0,
+  ])
+  let blank = transmittance(spectrum(x, Array::make(7, 0.0)))
+  let b = blank.subtract_baseline([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+  expect_degenerate(absorbance(crop(b, 1.0, 6.0)), [UnitVector])
+}
+
+///|
+test "dark and overrange corrections remain local across gain and fractional selection" {
+  let e = 4.336808689942018e-19
+  let x = regular_axis(0.0, 6.0, 7)
+  let t = transmittance(spectrum(x, [0.0, 0.0, e, 0.0, 2.0 * e, 0.0, 0.0]))
+  let dark = t.subtract_baseline([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0])
+  let again = crop(crop(dark, 0.0, 5.5), 1.0, 5.0)
+  let expected = [0.0, e, 0.0, 2.0 * e, 0.0]
+  assert_eq(absorbance(again).values(), expected)
+  let pc = affine_intensity(dark, 100.0, 0.0)
+  assert_eq(absorbance(crop(pc, 1.0, 5.0), percent=true).values(), expected)
+  let reduced = affine_intensity(crop(dark, 1.0, 6.0), 0.5, 0.0)
+  assert_eq(absorbance(reduced).values()[5], 0.0)
+}
+
+///|
+test "small measured corrections to a synthetic blank survive a remote dark channel" {
+  let e = 4.336808689942018e-19
+  let x = regular_axis(0.0, 5.0, 6)
+  for percent in [false, true] {
+    let full = if percent { 100.0 } else { 1.0 }
+    let t = transmittance(spectrum(x, Array::make(6, 0.0)), percent~)
+    for dark in [0.0, full, -e * full] {
+      let net = t.subtract_baseline([
+        dark,
+        0.0,
+        e * full,
+        4.0 * e * full,
+        2.0 * e * full,
+        0.0,
+      ])
+      let a = if dark < 0.0 {
+        let all = absorbance(net, percent~)
+        assert_eq(all.values()[0], 0.0)
+        crop(all, 1.0, 5.0)
+      } else {
+        absorbance(crop(net, 1.0, 5.0), percent~)
+      }
+      // -log10(1-d) / d = 1/ln(10) to better than one ulp here.
+      let y = affine_intensity(a, 1.0 / e, 0.0).values()
+      for i, v in [0.0, 1.0, 4.0, 2.0, 0.0] {
+        assert_true((y[i] - v * 0.4342944819032518).abs() < 1.0e-15)
+      }
+    }
+  }
+}

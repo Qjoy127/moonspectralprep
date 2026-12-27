@@ -638,16 +638,18 @@ fn Spectrum::after_transmission_gain(
     return self
   }
   let a = origin.input.sample_grid()
-  let mut low = a.values[0]
-  let mut peak = self.values[0]
+  // Nonpositive corrected transmissions have no logarithm. Do not use
+  // their masked inverse as an anchor even when only a later crop will
+  // remove them. Among tied displayed peaks use the precise absorbance.
+  let mut best = 0
   for i in 1..<self.length() {
-    if a.values[i] < low {
-      low = a.values[i]
-    }
-    if self.values[i] > peak {
-      peak = self.values[i]
+    if self.values[i] > self.values[best] ||
+      (self.values[i] == self.values[best] && a.values[i] < a.values[best]) {
+      best = i
     }
   }
+  let peak = self.values[best]
+  let low = a.values[best]
   if peak < 2.2250738585072014e-308 {
     return self
   }
@@ -939,8 +941,12 @@ fn optical_logs(
     for i in start..<stop {
       let v = t[i]
       let delta = reference - log_value(v)
-      out[i] = if delta < 1048576N && v != full {
-        transmission_ln(full, v)
+      out[i] = if delta.abs() < 1048576N && v != full {
+        if v < full {
+          transmission_ln(full, v)
+        } else {
+          -transmission_ln(v, full)
+        }
       } else {
         delta
       }
@@ -1034,23 +1040,21 @@ fn Spectrum::optical_result(
   // A later gain can bring a subnormal transmission back into the normal
   // range, but cannot undo the quantization. Commit the actual reading
   // on both grids now, preserving all unaffected channels independently.
-  if from_absorbance && self.values.any(fn(t) { t < 2.2250738585072014e-308 }) {
+  if from_absorbance &&
+    self.values.any(fn(t) { t >= 0.0 && t < 2.2250738585072014e-308 }) {
     let indices = Array::makei(self.length(), fn(i) {
-      if self.values[i] < 2.2250738585072014e-308 {
+      if self.values[i] >= 0.0 && self.values[i] < 2.2250738585072014e-308 {
         -1
       } else {
         i
       }
     })
     let observed = self.with_values(self.values).recover_channels(self, indices)
-    if self.values.any(fn(t) { t <= 0.0 }) {
-      return observed
-    }
     // Other channels may be outside the inverse domain until a later
     // calibration or crop. Do not take their logarithm in this step.
     let tiny = self.with_values(
       Array::makei(self.length(), fn(i) {
-        if indices[i] < 0 {
+        if indices[i] < 0 && self.values[i] > 0.0 {
           self.values[i]
         } else {
           1.0
@@ -1136,22 +1140,16 @@ pub fn absorbance(
     } else {
       affine_intensity(origin.input, 1.0, if percent { 2.0 } else { -2.0 })
     }
-    if original.values.any(fn(a) { a < 0.0 }) {
-      return measured_absorbance(input, denominator).optical_result(
-        input,
-        from_absorbance=false,
-        percent~,
-        measured=true,
-      )
-    }
-    let result = if input.values.all(fn(t) { t >= 2.2250738585072014e-308 }) {
+    // A subnormal reading has lost significant digits; a positive excess
+    // rounded to full scale has a public absorbance of zero. Re-measure
+    // only those channels, not unrelated weak deficits at the same scale.
+    let result = if original.values.all(a => a >= 0.0) &&
+      input.values.all(t => t >= 2.2250738585072014e-308) {
       original
     } else {
-      // Subnormal transmission loses significant digits. Use the measured
-      // logarithm there only; a distant underflow must not round a blank.
       let measured = measured_absorbance(input, denominator)
       let indices = Array::makei(input.length(), fn(i) {
-        if input.values[i] < 2.2250738585072014e-308 {
+        if input.values[i] < 2.2250738585072014e-308 || original.values[i] < 0.0 {
           -1
         } else {
           i
@@ -1178,11 +1176,24 @@ pub fn absorbance(
 fn measured_absorbance(
   input : Spectrum,
   denominator : Double,
+  partial~ : Bool = false,
+  measured~ : Bool = true,
 ) -> Spectrum raise SpectralError {
   let n = input.length()
   // Represent the actual ratio before taking any logarithm. This avoids
   // both percent underflow and inconsistent rounding at unit boundaries.
-  let (t, full) = optical_grid(input, denominator)
+  let (t, full) = optical_grid(input, denominator, residuals=partial, measured~)
+  // A private inverse may be needed before the caller has cropped dark
+  // channels. Only log positive readings; T itself is the validity mask.
+  // Overrange readings have a signed log and can later be scaled down.
+  // Public absorbance() still rejects both before consulting this cache.
+  if partial {
+    for i in 0..<n {
+      if input.values[i] <= 0.0 {
+        t[i] = full
+      }
+    }
+  }
   let ln2 = transmission_ln(2N, 1N)
   let ln10 = 3N * ln2 + transmission_ln(5N, 4N)
   let logs = Array::make(n, 0N)
@@ -1200,6 +1211,14 @@ fn measured_absorbance(
   for i in 2..<=n {
     let last = i - 1
     if i < n &&
+      (
+        !partial ||
+        (
+          input.values[i - 2] > 0.0 &&
+          input.values[last] > 0.0 &&
+          input.values[i] > 0.0
+        )
+      ) &&
       optical_steps(t[i - 2], t[last], t[i], x[last] - x[i - 2], x[i] - x[last])
       is Some((p, q)) {
       let num = a[last] * q
@@ -1368,7 +1387,12 @@ fn Spectrum::after_measured_baseline(
   guard input.optical is Some(origin) else { return self }
   let unit = if origin.percent { 100.0 } else { 1.0 }
   if origin.from_absorbance {
-    let observed = measured_absorbance(self, unit) catch { _ => return self }
+    let observed = measured_absorbance(
+      self,
+      unit,
+      partial=true,
+      measured=origin.measured,
+    )
     let indices = Array::makei(self.length(), fn(i) {
       if baseline[i] == 0.0 {
         i

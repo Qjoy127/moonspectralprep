@@ -264,10 +264,16 @@ pub fn resample(
     // Cropping can insert one or both endpoints. Recompute the inverse
     // there, keeping the actual interior observations intact. A valid
     // resampling never depends on the optional inverse being in range.
-    let measured = absorbance(result, percent=origin.percent) catch {
-      Invalid(_) | Numerical(_) => return result
-      error => raise error
-    }
+    let measured = measured_absorbance(
+      result,
+      if origin.percent {
+        100.0
+      } else {
+        1.0
+      },
+      partial=true,
+      measured=origin.measured,
+    )
     measured.recover_channels(origin.input, indices)
   }
   { ..result, optical: Some({ ..origin, input: selected, }), }
