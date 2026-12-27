@@ -134,6 +134,63 @@ pub fn masked_polynomial_baseline(
 }
 
 ///|
+// If the selected background lies on one OD line, a contact can be
+// proved in the original transmission domain. No decision here depends
+// on the size of a residual. Certify *all* fitted points, including for
+// an overdetermined fit; an unrelated peak in the mask invalidates it.
+fn continuum_contacts(
+  input : Spectrum,
+  selected : Array[Bool],
+  degree : Int32,
+  xe : Int32,
+) -> Array[Bool]? {
+  guard degree > 0 && input.measured_calibration() is Some(c) else {
+    return None
+  }
+  let (t, _) = optical_grid(c.reference, if c.percent { 100.0 } else { 1.0 }) catch {
+    _ => return None
+  }
+  let mut first = 0
+  let mut last = input.length() - 1
+  while !selected[first] {
+    first += 1
+  }
+  while !selected[last] {
+    last -= 1
+  }
+  let on_line = fn(i : Int32) {
+    if i == first || i == last {
+      return true
+    }
+    if t[first] == t[last] {
+      return t[i] == t[first]
+    }
+    let (a, b, d) = if i < first {
+      (i, first, last)
+    } else if i > last {
+      (first, last, i)
+    } else {
+      (first, i, last)
+    }
+    if !((t[a] < t[b] && t[b] < t[d]) || (t[a] > t[b] && t[b] > t[d])) {
+      return false
+    }
+    let x = grid_integer(input.axis[b], xe)
+    let l = x - grid_integer(input.axis[a], xe)
+    let r = grid_integer(input.axis[d], xe) - x
+    // optical_steps also recognizes index-linear sequences; use only
+    // physical-coordinate lines for this fit.
+    optical_steps(t[a], t[b], t[d], l, r) is Some((p, q)) && p * r == q * l
+  }
+  for i in (first + 1)..<last {
+    if selected[i] && !on_line(i) {
+      return None
+    }
+  }
+  Some(Array::makei(input.length(), i => selected[i] || on_line(i)))
+}
+
+///|
 // The public result owns rounded arrays. A continuing pipeline can also
 // consume the exact residuals already computed during subtraction.
 fn masked_fit(
@@ -189,13 +246,18 @@ fn masked_fit(
   let residual = Array::make(input.length(), 0.0)
   let divisor = poly.denominator * grid.divisor
   let exact = Array::make(input.length(), 0N)
+  let contacts = continuum_contacts(input, selected, degree, xe)
   for i in 0..<input.length() {
     let t = grid_integer(input.axis[i], xe)
     let fitted = evaluate_grid(poly.coefficients, t) << (poly.y_exp - e)
     let measured = (grid.values[i] << (ye - e)) * poly.denominator
     // Round independently: a peak can be smaller than one background ulp.
-    exact[i] = measured - fitted
-    baseline[i] = grid_value(fitted, divisor, e)
+    if contacts is Some(mask) && mask[i] {
+      baseline[i] = input.values[i]
+    } else {
+      exact[i] = measured - fitted
+      baseline[i] = grid_value(fitted, divisor, e)
+    }
     residual[i] = grid_value(exact[i], divisor, e)
   }
   let fit = baseline_result(

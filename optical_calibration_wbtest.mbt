@@ -754,3 +754,238 @@ test "standardizing a reversed response cancels before batch averaging" {
     }
   }
 }
+
+///|
+test "calibrating each measured absorbance before averaging cannot invent a band" {
+  let x = [0.0, 1.0, 2.0]
+  for k in [1.0, 0.5, 2.0, -0.5] {
+    for d in [0.5, -0.5, 0.125] {
+      let a = absorbance(spectrum(x, [9.0, 1.0, 9.0]), percent=true)
+      let b = absorbance(spectrum(x, [3.0, 27.0, 3.0]), percent=true)
+      let after = affine_intensity(summarize_batch([a, b]).mean_spectrum, k, d)
+      let pair = [affine_intensity(a, k, d), affine_intensity(b, k, d)]
+      for rows in [pair, [pair[1], pair[0]]] {
+        let m = summarize_batch(rows).mean_spectrum
+        assert_eq(m.values(), after.values())
+        expect_degenerate(m, [RangeNormalize])
+        assert_eq(integrate_band(m, 0.0, 2.0, remove_chord=true).area, 0.0)
+        if k > 0.0 && d >= 0.0 {
+          expect_degenerate(m, [
+            Transmittance(true),
+            Absorbance(true),
+            RangeNormalize,
+          ])
+        }
+      }
+    }
+  }
+}
+
+///|
+test "different OD offsets and an adjacent real measured deficit" {
+  let x = [0.0, 1.0, 2.0]
+  let a = absorbance(spectrum(x, [2.0, 18.0, 2.0]), percent=true)
+  for v in [3.0, 2.9999999999999996, 3.0000000000000004] {
+    let b = absorbance(spectrum(x, [27.0, v, 27.0]), percent=true)
+    let m = summarize_batch([a, affine_intensity(b, 1.0, 0.25)]).mean_spectrum
+    if v == 3.0 {
+      expect_degenerate(m, [RangeNormalize])
+    } else {
+      assert_eq(
+        range_normalize(m).values(),
+        if v < 3.0 {
+          [0.0, 1.0, 0.0]
+        } else {
+          [1.0, 0.0, 1.0]
+        },
+      )
+    }
+  }
+}
+
+///|
+test "absorbance coadd uses signed path lengths before logarithms" {
+  let x = [0.0, 1.0, 2.0]
+  let a = absorbance(spectrum(x, [3.0, 1.0, 3.0]), percent=true)
+  for k in [2.0, -2.0] {
+    let y = if k > 0.0 { [3.0, 27.0, 3.0] } else { [27.0, 3.0, 27.0] }
+    let b = absorbance(spectrum(x, y), percent=true)
+    let m = summarize_batch([affine_intensity(a, k, 1.0), b]).mean_spectrum
+    expect_degenerate(m, [RangeNormalize])
+  }
+}
+
+///|
+test "calibrated coadd keeps zero sidebands physical around a true absorption" {
+  let p = pipeline([Absorbance(true), Affine(1.0, 0.5)])
+  let x = [0.0, 1.0, 2.0]
+  let m = summarize_batch([
+      p.run(spectrum(x, [90.0, 90.0, 40.0])).spectrum,
+      p.run(spectrum(x, [24.0, 12.0, 54.0])).spectrum,
+    ]).mean_spectrum
+  let t = pipeline([
+    PolynomialBaseline([true, false, true], 0),
+    Transmittance(true),
+  ]).run(m).spectrum.values()
+  assert_eq(t[0], 100.0)
+  assert_eq(t[2], 100.0)
+  assert_true((t[1] - 70.71067811865476).abs() < 1.0e-12)
+}
+
+///|
+test "unequal optical paths preserve constant weighted measured products" {
+  let x = [0.0, 1.0, 2.0]
+  for k in [2.0, -2.0] {
+    for i in 2..<=7 {
+      for j in 1..<=2 {
+        let f = i.to_double()
+        let r = j.to_double()
+        let y = if k > 0.0 {
+          [r, f * f * r, r]
+        } else {
+          [f * f * r, r, f * f * r]
+        }
+        let a = absorbance(spectrum(x, [f, 1.0, f]), percent=true)
+        let b = absorbance(spectrum(x, y), percent=true)
+        let m = summarize_batch([affine_intensity(a, k, 1.0), b]).mean_spectrum
+        expect_degenerate(m, [RangeNormalize])
+      }
+    }
+  }
+}
+
+///|
+// Unrelated absorption bands force several factor tables. The three
+// references at equal spacing are a geometric progression in T, hence
+// exactly collinear in OD even when they share no local factor table.
+fn continuum_scan(
+  first : Double,
+  middle : Double,
+  last : Double,
+) -> Spectrum raise SpectralError {
+  let y : Array[Double] = [
+    257.0, 263.0, 269.0, 271.0, 277.0, 281.0, 283.0, 293.0, 307.0, 311.0, 313.0,
+    317.0, 331.0, 337.0, 347.0, 349.0, 353.0, 359.0, 367.0, 373.0, 379.0, 383.0,
+    389.0, 397.0, 401.0, 409.0, 419.0, 421.0, 431.0, 433.0, 439.0, 443.0, 449.0,
+    457.0, 461.0, 463.0, 467.0, 479.0, 487.0, 491.0, 499.0, 503.0, 509.0, 521.0,
+    523.0, 541.0, 547.0, 557.0, 563.0, 569.0, 571.0, 577.0, 587.0, 593.0, 599.0,
+    601.0, 607.0, 613.0, 617.0, 619.0, 631.0, 641.0, 643.0, 647.0, 653.0, 659.0,
+    661.0, 673.0, 677.0, 683.0, 691.0, 701.0, 709.0, 719.0, 727.0, 733.0, 739.0,
+    743.0, 751.0, 757.0, 761.0,
+  ].map(v => v / 65536.0)
+  y[0] = first
+  y[40] = middle
+  y[80] = last
+  spectrum(regular_axis(0.0, 80.0, 81), y)
+}
+
+///|
+test "sparse OD references cannot invent a signed peak at a true continuum contact" {
+  let mask = Array::makei(81, i => i == 0 || i == 80)
+  for v in [0.40625, 0.40624999999999994, 0.40625000000000006] {
+    let raw = continuum_scan(169.0 / 256.0, v, 0.25)
+    let a = absorbance(raw)
+    let fit = masked_polynomial_baseline(a, mask, degree=1)
+    let p = pipeline([Absorbance(false), PolynomialBaseline(mask, 1)])
+    let r = pipeline_from_json(@json.parse(p.to_json().stringify())).run(raw).spectrum
+    assert_eq(fit.corrected, r.values())
+    let anchors = resample(r, [0.0, 40.0, 80.0])
+    if v == 0.40625 {
+      assert_eq(fit.corrected[40], 0.0)
+      expect_degenerate(anchors, [RangeNormalize])
+      assert_eq(transmittance(r).values()[40], 1.0)
+    } else if v < 0.40625 {
+      assert_eq(range_normalize(anchors).values(), [0.0, 1.0, 0.0])
+      assert_true(transmittance(r).values()[40] < 1.0)
+    } else {
+      assert_eq(range_normalize(anchors).values(), [1.0, 0.0, 1.0])
+      assert_true(
+        try {
+          ignore(transmittance(r))
+          false
+        } catch {
+          Invalid(_) => true
+          e => raise e
+        },
+      )
+    }
+  }
+}
+
+///|
+test "selecting measured knots commutes with logarithms and differentiation" {
+  for pair in [(13.0, 8.0), (29.0, 16.0), (59.0, 53.0), (271.0, 229.0)] {
+    let (p, q) = pair
+    let high = if p > 100.0 { 512.0 } else { 64.0 }
+    let raw = continuum_scan(
+      p * p / (high * high),
+      p * q / (high * high),
+      q * q / (high * high),
+    )
+    let axis = [0.0, 40.0, 80.0]
+    let selected = resample(absorbance(raw), axis)
+    assert_eq(selected.values(), absorbance(resample(raw, axis)).values())
+    expect_degenerate(selected, [LocalPolynomial(3, 2, 1), RangeNormalize])
+    expect_degenerate(selected, [LocalPolynomial(3, 2, 2), UnitVector])
+  }
+}
+
+///|
+test "non-midpoint contacts with shared composite scale and genuine neighbors" {
+  let mask = Array::makei(81, i => i == 0 || i == 80)
+  let t = continuum_scan(0.75 * 707281.0 / 1048576.0, 0.01, 0.75)
+  let y = t.values()
+  y[60] = 0.75 * 29.0 / 32.0
+  let a = affine_intensity(absorbance(t.with_values(y)), 0.5, 0.125)
+  assert_eq(masked_polynomial_baseline(a, mask, degree=1).corrected[60], 0.0)
+  expect_degenerate(resample(a, [0.0, 60.0, 80.0]), [
+    LocalPolynomial(3, 2, 1),
+    RangeNormalize,
+  ])
+  y[60] = y[60] - 1.0 / 65536.0
+  let b = affine_intensity(absorbance(t.with_values(y)), 0.5, 0.125)
+  assert_true(masked_polynomial_baseline(b, mask, degree=1).corrected[60] > 0.0)
+}
+
+///|
+test "OD zero calibration before local average preserves a straight transmitted response" {
+  let x = regular_axis(0.0, 4.0, 5)
+  for offset in [0.015625, 0.125, 0.5, 1.0] {
+    for peak in [27.0, 26.999999999999996, 27.000000000000004] {
+      let measurement = spectrum(x, [1.0, 8.0, 1.0, 8.0, peak])
+      let a = pipeline([
+          Absorbance(true),
+          Affine(1.0, offset),
+          LocalPolynomial(3, 0, 0),
+          Transmittance(true),
+          Crop(1.0, 3.0),
+        ]).run(measurement).spectrum
+      let area = integrate_band(a, 1.0, 3.0, remove_chord=true).area
+      if peak == 27.0 {
+        assert_eq(area, 0.0)
+      } else {
+        assert_true((area > 0.0) == (peak < 27.0) && area != 0.0)
+      }
+    }
+  }
+}
+
+///|
+test "fractional OD offset of averaged scans remains a common transmission multiplier" {
+  let x = [0.0, 1.0, 2.0]
+  for offset in [0.015625, 0.125, 0.5, 1.0] {
+    let p = pipeline([Absorbance(true), Affine(1.0, offset)])
+    let a = p.run(spectrum(x, [1.0, 2.0, 3.0])).spectrum
+    for v in [12.0, 11.999999999999998, 12.000000000000002] {
+      let b = p.run(spectrum(x, [4.0, 8.0, v])).spectrum
+      let avg = summarize_batch([a, b]).mean_spectrum
+      let t = transmittance(avg, percent=true)
+      let area = integrate_band(t, 0.0, 2.0, remove_chord=true).area
+      if v == 12.0 {
+        assert_eq(area, 0.0)
+      } else {
+        assert_true((area > 0.0) == (v < 12.0) && area != 0.0)
+      }
+    }
+  }
+}

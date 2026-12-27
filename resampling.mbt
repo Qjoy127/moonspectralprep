@@ -200,6 +200,54 @@ pub fn resample(
   } else {
     sampled
   }
+  if result.calibration is Some(c) && c.measured {
+    let restored = result.restore_measurements(c)
+    return {
+      ..restored,
+      optical: resample_optical(input, axis, result).optical,
+    }
+  }
+  resample_optical(input, axis, result)
+}
+
+///|
+// A sparse selection can bring exact geometric steps together that
+// previously belonged to different logarithm tables. Rebuild only for
+// measured knots, never by exponentiating a synthetic response.
+fn Spectrum::restore_measurements(
+  self : Spectrum,
+  c : OpticalCalibration,
+) -> Spectrum {
+  let restored = try {
+    let a = measured_absorbance(
+      c.reference,
+      if c.percent {
+        100.0
+      } else {
+        1.0
+      },
+    )
+    a.map_sections(c.slope, 0, c.shift, 0, c.divisor)
+  } catch {
+    _ => return self
+  }
+  if restored.values != self.values {
+    return self
+  }
+  {
+    ..self,
+    precise: restored.precise,
+    projection: restored.projection,
+    lines: restored.lines,
+  }
+}
+
+///|
+fn resample_optical(
+  input : Spectrum,
+  axis : Array[Double],
+  result : Spectrum,
+) -> Spectrum raise SpectralError {
   if input.transmission is Some(anchor) {
     // Linear interpolation commutes with an affine map in transmission,
     // not in absorbance. Resample the uncorrected transmission as well.
@@ -282,7 +330,13 @@ pub fn resample(
     )
     measured.recover_channels(origin.input, indices)
   }
-  { ..result, optical: Some({ ..origin, input: selected, }), }
+  let output = { ..result, optical: Some({ ..origin, input: selected, }), }
+  if result.calibration is None &&
+    kept == axis.length() &&
+    output.measured_calibration() is Some(c) {
+    return output.restore_measurements(c)
+  }
+  output
 }
 
 ///|
@@ -330,7 +384,14 @@ fn OpticalCalibration::resample_reference(
   if reference.values.contains(0.0) {
     return sampled
   }
-  { ..sampled, calibration: Some({ ..self, reference, }), }
+  {
+    ..sampled,
+    calibration: Some({
+      ..self,
+      reference,
+      measured: self.measured && !indices.contains(-1),
+    }),
+  }
 }
 
 ///|

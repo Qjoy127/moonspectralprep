@@ -904,6 +904,7 @@ fn Spectrum::root_inverse(
   high : BigInt,
   degree : Int32,
   percent : Bool,
+  offset? : (BigInt, BigInt),
 ) -> Spectrum raise SpectralError {
   let d = Array::make(t.length(), high)
   if degree > 1 {
@@ -923,6 +924,19 @@ fn Spectrum::root_inverse(
         d[i] = scale
       }
     })
+  }
+  if offset is Some((num, den)) {
+    // A fractional OD shift is one shared multiplier. Apply it once to
+    // the reduced root grid; independent exponentials can bend a line.
+    let ln10 = 3N * transmission_ln(2N, 1N) + transmission_ln(5N, 4N)
+    let (factor, scale) = inverse_fraction(num, den, ln10)
+    if factor.is_zero() {
+      return self
+    }
+    for i in 0..<t.length() {
+      t[i] = t[i] * factor
+      d[i] = d[i] * scale
+    }
   }
   self.cache_inverse(t, d, self.sample_grid(), percent)
 }
@@ -1030,6 +1044,26 @@ fn optical_basis(t : Array[BigInt], full : BigInt) -> Array[BigInt] {
 fn optical_log(v : BigInt, ln2 : BigInt) -> BigInt {
   let power = v.bit_length() - 1
   BigInt::from_int(power) * ln2 + transmission_ln(v, 1N << power)
+}
+
+///|
+// Only direct observations certify equal products. A transmission
+// reconstructed from a rounded logarithm is not such an observation.
+fn Spectrum::measured_calibration(self : Spectrum) -> OpticalCalibration? {
+  if self.calibration is Some(c) {
+    return if c.measured { Some(c) } else { None }
+  }
+  guard self.optical is Some(src) && !src.from_absorbance && src.measured else {
+    return None
+  }
+  Some({
+    reference: src.input,
+    percent: src.percent,
+    measured: true,
+    slope: 1N,
+    shift: 0N,
+    divisor: 1N,
+  })
 }
 
 ///|

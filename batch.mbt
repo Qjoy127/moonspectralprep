@@ -139,6 +139,132 @@ fn channel_deviation(
 }
 
 ///|
+// A calibrated row is a log of a *measured* fraction plus an exact
+// offset. Combine commensurate path lengths as signed powers before
+// taking any logs. Equal products must remain equal even when the two
+// spectra were measured on different grids. Never reconstruct a hidden
+// weak absorption from a synthesized transmission.
+fn calibrated_coadd(batch : Array[Spectrum]) -> Spectrum? raise SpectralError {
+  let maps : Array[OpticalCalibration] = []
+  let mut unit = 1N
+  for row in batch {
+    guard row.measured_calibration() is Some(c) else { return None }
+    guard common_divisor(unit, c.divisor) is Some(next) else { return None }
+    unit = next
+    maps.push(c)
+  }
+  let first = maps[0]
+  let source = first.reference.sample_grid()
+  if maps.all(c => {
+      let g = c.reference.sample_grid()
+      c.slope == first.slope &&
+      c.shift == first.shift &&
+      c.divisor == first.divisor &&
+      c.percent == first.percent &&
+      g.exponent == source.exponent &&
+      g.divisor == source.divisor &&
+      g.values == source.values
+    }) {
+    return Some(batch[0])
+  }
+  let mut gain = 0N
+  let mut shift = 0N
+  for c in maps {
+    let factor = unit / c.divisor
+    gain = grid_gcd(gain, c.slope.abs() * factor)
+    shift = shift + c.shift * factor
+  }
+  if gain.is_zero() {
+    return None
+  }
+  let n = batch[0].length()
+  let values = Array::make(n, 1N)
+  let denominators = Array::make(n, 1N)
+  for c in maps {
+    let power = c.slope.abs() * (unit / c.divisor) / gain
+    if power > 4096N {
+      return None
+    }
+    let (t, full) = optical_grid(
+      c.reference,
+      if c.percent {
+        100.0
+      } else {
+        1.0
+      },
+    ) catch {
+      _ => return None
+    }
+    for i in 0..<n {
+      let reduce = optical_gcd(t[i], full)
+      let (a, b) = if c.slope < 0N {
+        (full / reduce, t[i] / reduce)
+      } else {
+        (t[i] / reduce, full / reduce)
+      }
+      if a.bit_length() * power.to_int() > 4096 ||
+        b.bit_length() * power.to_int() > 4096 {
+        return None
+      }
+      let top = values[i] * a.pow(power)
+      let bottom = denominators[i] * b.pow(power)
+      let g = optical_gcd(top, bottom)
+      values[i] = top / g
+      denominators[i] = bottom / g
+      if values[i].bit_length() > 4096 || denominators[i].bit_length() > 4096 {
+        return None
+      }
+    }
+  }
+  let mut full = 1N
+  for den in denominators {
+    guard common_divisor(full, den) is Some(next) else { return None }
+    full = next
+  }
+  let mut bits = full.bit_length()
+  for i in 0..<n {
+    values[i] = values[i] * (full / denominators[i])
+    if values[i].bit_length() > bits {
+      bits = values[i].bit_length()
+    }
+  }
+  if bits > 4096 {
+    return None
+  }
+  let divisor = unit * BigInt::from_int(batch.length())
+  let base = product_absorbance(batch[0].axis, values, full, 1)
+  let factor = grid_gcd(grid_gcd(gain, shift.abs()), divisor)
+  let mean = base.map_sections(
+    gain / factor,
+    0,
+    shift / factor,
+    0,
+    divisor / factor,
+  )
+  // Fold a decimal correction into the same root, not two rounded
+  // radicals. For large or incommensurate exponents retain the corrected
+  // mean and let the ordinary inverse path handle the conversion.
+  let h = grid_gcd(gain, divisor)
+  let power = gain / h
+  let degree = divisor / h
+  if degree <= 1024N && power <= 4096N && bits * power.to_int() <= 4096 {
+    let exact = (shift % h).is_zero() &&
+      shift.abs() / h <= 1024N &&
+      bits * power.to_int() + 4 * (shift.abs() / h).to_int() <= 4096
+    let offset = if exact { None } else { Some((shift, divisor)) }
+    let ten = if exact { 10N.pow(shift.abs() / h) } else { 1N }
+    for i in 0..<n {
+      values[i] = values[i].pow(power) * (if shift < 0N { ten } else { 1N })
+    }
+    full = full.pow(power) * (if shift > 0N { ten } else { 1N })
+    return Some(
+      mean.root_inverse(values, full, degree.to_int(), maps[0].percent, offset?),
+    )
+  }
+  Some(mean)
+}
+
+///|
 // The arithmetic mean of absorbances corresponds to a geometric mean
 // of transmissions. Work in fractions of full scale (possibly mixed
 // units). Never average the cached transmissions arithmetically.
@@ -314,7 +440,13 @@ pub fn summarize_batch(
     require_same_axis(batch[0], input, 0.0)
   }
   let deviations = Array::make(n, 0.0)
-  let average = batch_mean(batch, deviations~).mean_inverse(batch)
+  let raw = batch_mean(batch, deviations~)
+  let average = if batch.any(row => row.calibration is Some(_)) &&
+    calibrated_coadd(batch) is Some(corrected) {
+    corrected
+  } else {
+    raw.mean_inverse(batch)
+  }
   {
     mean_spectrum: average,
     sample_deviations: deviations,
