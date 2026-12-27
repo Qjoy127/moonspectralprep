@@ -54,7 +54,7 @@
 
 ## 0.3.1 数值回归
 
-在原 38 项测试之外，`numerical_invariants_wbtest.mbt` 新增 23 项，共 55 项。运行 `moon test --deny-warn --target wasm-gc` 可复验，也可把目标改为 `wasm`、`js` 或 `native`。其中：
+在原 38 项测试之外，`numerical_invariants_wbtest.mbt` 新增 17 项，共 55 项。运行 `moon test --deny-warn --target wasm-gc` 可复验，也可把目标改为 `wasm`、`js` 或 `native`。其中：
 
 - Raman：沿用示例的网格和处理参数，对空白谱要求两个去弦面积都为零、拒绝无意义的比值；另用微弱峰确认没有通过抬高阈值掩盖信号。
 - NIR：用接近常量的参考校验真实常量样本被拒绝，前后有效样本及下标不受影响。SNV 分别检查均值与样本标准差。
