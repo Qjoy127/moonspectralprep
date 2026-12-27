@@ -8,7 +8,7 @@ pub(all) suberror SpectralError {
 ///|
 // The immediate inverse of an optical map can use the actual input rather
 // than re-evaluating a transcendental function on rounded observations.
-// Only a single source is retained; it never carries another source.
+// Inverses do not retain earlier inverses.
 priv struct OpticalSource {
   input : Spectrum
   // A measured transmission defines its own full-scale reference. A
@@ -19,8 +19,21 @@ priv struct OpticalSource {
 }
 
 ///|
+// One fixed transmission reference, not a history of intermediate spectra.
+// A' = (slope * A + shift) / divisor. The divisor is a power of two.
+priv struct OpticalCalibration {
+  reference : Spectrum
+  measured : Bool
+  percent : Bool
+  slope : BigInt
+  shift : BigInt
+  divisor : BigInt
+}
+
+///|
 /// Owned arrays; construction rejects nonfinite samples and unordered axes.
 struct Spectrum {
+  calibration : OpticalCalibration?
   optical : OpticalSource?
   // Kept only through operations that preserve the model. Construction, decoding
   // and replacement of measurements always start from the supplied values.
@@ -105,6 +118,7 @@ pub fn spectrum(
     }
   }
   {
+    calibration: None,
     optical: None,
     axis: axis.copy(),
     values: values.copy(),

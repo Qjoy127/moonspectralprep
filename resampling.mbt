@@ -191,7 +191,15 @@ pub fn resample(
   input : Spectrum,
   axis : Array[Double],
 ) -> Spectrum raise SpectralError {
-  let result = resample_values(input, axis)
+  let sampled = resample_values(input, axis)
+  let result = if input.calibration is Some(c) {
+    c.resample_reference(sampled) catch {
+      Invalid(_) | Numerical(_) => sampled
+      err => raise err
+    }
+  } else {
+    sampled
+  }
   guard input.optical is Some(origin) else { return result }
   // Selecting channels commutes with pointwise optical conversion. Linear
   // interpolation does not commute with a logarithm or an exponential
@@ -251,7 +259,7 @@ pub fn resample(
     return result
   }
   let selected = if kept == axis.length() {
-    resample_values(origin.input, axis)
+    resample(origin.input, axis)
   } else {
     // Cropping can insert one or both endpoints. Recompute the inverse
     // there, keeping the actual interior observations intact. A valid
@@ -263,6 +271,54 @@ pub fn resample(
     measured.recover_channels(origin.input, indices)
   }
   { ..result, optical: Some({ ..origin, input: selected, }), }
+}
+
+///|
+// Interpolate on the absorbance axis, not the original transmission axis.
+// Undo the affine map on the unrounded grid at the new coordinates, then
+// reconstruct only new channels by the same geometric interpolation as
+// uncalibrated absorbance. Knot selection needs no logarithm or power.
+fn OpticalCalibration::resample_reference(
+  self : OpticalCalibration,
+  sampled : Spectrum,
+) -> Spectrum raise SpectralError {
+  let source = self.reference
+  let indices = Array::make(sampled.length(), -1)
+  let mut j = 0
+  for i in 0..<sampled.length() {
+    while source.axis[j] < sampled.axis[i] {
+      j += 1
+    }
+    if source.axis[j] == sampled.axis[i] {
+      indices[i] = j
+    }
+  }
+  let reference = if indices.contains(-1) {
+    let g = sampled.sample_grid()
+    let e = if g.exponent < 0 { g.exponent } else { 0 }
+    let factor = self.divisor << (g.exponent - e)
+    let shift = (self.shift * g.divisor) << -e
+    let divisor = self.slope.abs() * g.divisor
+    let values = g.values.map(v => {
+      if self.slope < 0N {
+        shift - v * factor
+      } else {
+        v * factor - shift
+      }
+    })
+    let y = values.map(v => grid_value(v, divisor, e))
+    let original = {
+      ..sampled.with_values(y),
+      precise: Some({ values, divisor, exponent: e, }),
+    }
+    resampled_transmission(source, original, indices, self.percent)
+  } else {
+    resample_values(source, sampled.axis)
+  }
+  if reference.values.contains(0.0) {
+    return sampled
+  }
+  { ..sampled, calibration: Some({ ..self, reference, }), }
 }
 
 ///|

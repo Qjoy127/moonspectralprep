@@ -189,7 +189,7 @@ fn Spectrum::mean_inverse(
     }
   }
   if identical {
-    return { ..self, optical: Some(first), }
+    return { ..self, optical: Some(first), calibration: batch[0].calibration, }
   }
   if first.from_absorbance || !bounded || scale.bit_length() > 4096 {
     return self

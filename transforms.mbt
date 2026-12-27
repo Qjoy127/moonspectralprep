@@ -64,11 +64,14 @@ pub fn affine_intensity(
 ) -> Spectrum raise SpectralError {
   finite(scale, "intensity scale")
   finite(offset, "intensity offset")
-  guard input.optical is Some(origin) else {
-    return affine_values(input, scale, offset)
-  }
   if scale == 1.0 && offset == 0.0 {
     return input
+  }
+  if input.calibration is Some(c) {
+    return c.apply(affine_values(input, scale, offset), scale, offset)
+  }
+  guard input.optical is Some(origin) else {
+    return affine_values(input, scale, offset)
   }
   // A uniform gain on transmission is a common offset in absorbance.
   // An additive dark correction is not, so it invalidates the inverse.
@@ -101,9 +104,27 @@ pub fn affine_intensity(
       )
     }
     let shifted = if unit == 1N {
-      affine_values(origin.input, 1.0, grid_value(delta, unit, 0))
+      affine_intensity(origin.input, 1.0, grid_value(delta, unit, 0))
     } else {
-      origin.input.shift_absorbance(delta, unit)
+      let a = origin.input.shift_absorbance(delta, unit)
+      // A uniform transmission gain commutes with a pure absorbance
+      // offset. Move the gain to the reference, not the rounded inverse.
+      if origin.input.calibration is Some(c) && c.slope == c.divisor {
+        let reference = try affine_values(c.reference, scale, 0.0) catch {
+          Invalid(_) | Numerical(_) => None
+          err => raise err
+        } noraise {
+          t => Some(t)
+        }
+        if reference is Some(t) &&
+          t.values.all(v => v >= 2.2250738585072014e-308) {
+          { ..a, calibration: Some({ ..c, reference: t, measured: false, }), }
+        } else {
+          a
+        }
+      } else {
+        a
+      }
     }
     return calibrated.optical_result(
       shifted,
@@ -113,26 +134,78 @@ pub fn affine_intensity(
     )
   }
   let result = affine_values(input, scale, offset)
-  // T' = T^scale * 10^(-offset) in fractional units. Keep a shared
-  // grid for supported exponents and respect the physical domain of
-  // both conversions. Otherwise use ordinary exponential evaluation.
   if !origin.from_absorbance &&
     !origin.incomplete() &&
-    input.values.all(fn(a) { a >= 0.0 }) &&
-    offset.abs() <= 307.0 &&
-    result.values.all(fn(a) { a >= 0.0 }) {
-    let full = if origin.percent { 100.0 } else { 1.0 }
-    guard transmission_power(origin.input, full, scale, offset) is Some(scaled) else {
-      return result
+    input.values.all(fn(a) { a >= 0.0 }) {
+    let initial : OpticalCalibration = {
+      reference: origin.input,
+      measured: origin.measured,
+      percent: origin.percent,
+      slope: 1N,
+      shift: 0N,
+      divisor: 1N,
     }
-    if scaled.values.all(fn(t) { t >= 2.2250738585072014e-308 && t <= full }) {
-      return {
-        ..result,
-        optical: Some({ ..origin, input: scaled, measured: false, }),
-      }
-    }
+    return initial.apply(result, scale, offset)
   }
   result
+}
+
+///|
+// Compose on the absorbance grid *before* exponentiating. Multiplying
+// separately rounded 10^(-b) factors can leave a normalizable residual
+// even for b followed by -b. Keep a bounded, exact dyadic pair instead.
+fn OpticalCalibration::apply(
+  self : OpticalCalibration,
+  result : Spectrum,
+  scale : Double,
+  offset : Double,
+) -> Spectrum raise SpectralError {
+  if scale == 0.0 {
+    return result
+  }
+  let e = grid_exponent([scale, offset, 1.0])
+  let k = grid_integer(scale, e)
+  let slope = self.slope * k
+  let shift = self.shift * k + self.divisor * grid_integer(offset, e)
+  let divisor = self.divisor << -e
+  let common = grid_gcd(grid_gcd(slope.abs(), shift.abs()), divisor)
+  let c = {
+    ..self,
+    slope: slope / common,
+    shift: shift / common,
+    divisor: divisor / common,
+  }
+  if c.divisor.bit_length() > 4096 ||
+    c.slope.abs().bit_length() > 4096 ||
+    c.shift.abs().bit_length() > 4096 {
+    return result
+  }
+  let pending = { ..result, calibration: Some(c), }
+  // Only an actual conversion needs a physical, representable inverse.
+  // A later calibration may undo a negative or very large intermediate.
+  if result.values.any(fn(a) { a < 0.0 }) || c.shift.abs() > 307N * c.divisor {
+    return pending
+  }
+  let full = if c.percent { 100.0 } else { 1.0 }
+  let identity = c.slope == c.divisor && c.shift == 0N
+  let scaled = if identity {
+    c.reference
+  } else {
+    guard c.transmission_power(full) is Some(t) else { return pending }
+    t
+  }
+  if scaled.values.any(fn(t) { t < 2.2250738585072014e-308 || t > full }) {
+    return pending
+  }
+  {
+    ..pending,
+    optical: Some({
+      input: scaled,
+      percent: c.percent,
+      from_absorbance: false,
+      measured: identity && c.measured,
+    }),
+  }
 }
 
 ///|
@@ -294,24 +367,22 @@ fn relative_root(
 }
 
 ///|
-fn transmission_power(
-  source : Spectrum,
+fn OpticalCalibration::transmission_power(
+  self : OpticalCalibration,
   unit : Double,
-  scale : Double,
-  offset : Double,
 ) -> Spectrum? raise SpectralError {
   // Bound numerator and denominator of the dyadic exponent independently.
-  if scale < 0.125 || scale > 8.0 {
+  let h = grid_gcd(self.slope.abs(), self.divisor)
+  let power = self.slope / h
+  let root = self.divisor / h
+  if power < 1N || power > 8N || root > 8N || root > 8N * power {
     return None
   }
-  let mut p = scale
-  while p != p.to_int().to_double() && p < 8.0 {
-    p = p * 2.0
+  let source = self.reference
+  let (t, full) = optical_grid(source, unit, measured=self.measured) catch {
+    Invalid(_) => return None
+    error => raise error
   }
-  if p > 8.0 || p != p.to_int().to_double() {
-    return None
-  }
-  let (t, full) = optical_grid(source, unit)
   let mut common = full
   for v in t {
     common = optical_gcd(common, v)
@@ -323,25 +394,29 @@ fn transmission_power(
   for i in 0..<t.length() {
     t[i] = t[i] / common
   }
-  let q = (p / scale).to_int()
-  let power = BigInt::from_int(p.to_int())
-  if d.bit_length() * p.to_int() > 4096 * q {
+  let q = root.to_int()
+  if d.bit_length() * power.to_int() > 4096 * q {
     return None
   }
-  let mut gain = @math.pow(10.0, -offset)
+  let mut factor = if unit == 100.0 { 100N } else { 1N }
+  let mut denominator = 1N
   // A decimal offset may cancel a radical in the measured fraction:
   // sqrt(0.1)*10^(-0.5) is exactly 0.1, not two rounded factors.
-  let decimal = offset * q.to_double()
+  let decimal = self.shift * root
   let mut multiplier = 1N
   let mut divisor = 1N
-  if decimal == decimal.to_int().to_double() && decimal.abs() <= 1024.0 {
-    let ten = 10N.pow(BigInt::from_int(decimal.abs().to_int()))
-    if decimal < 0.0 {
+  if decimal % self.divisor == 0N && decimal.abs() <= 1024N * self.divisor {
+    let ten = 10N.pow(decimal.abs() / self.divisor)
+    if decimal < 0N {
       multiplier = ten
     } else {
       divisor = ten
     }
-    gain = 1.0
+  } else {
+    let ln10 = 3N * transmission_ln(2N, 1N) + transmission_ln(5N, 4N)
+    let (n, den) = inverse_fraction(self.shift, self.divisor, ln10)
+    factor = factor * n
+    denominator = den
   }
   if q > 1 {
     // Read original channels across chunk boundaries; never factor a
@@ -381,8 +456,11 @@ fn transmission_power(
       t[i] = t[i].pow(power) * multiplier
     }
   }
-  let e = grid_exponent([gain])
-  let factor = grid_integer(gain, e) * (if unit == 100.0 { 100N } else { 1N })
+  d = d * denominator
+  if d.bit_length() > 4096 {
+    return None
+  }
+  let e = 0
   let y = Array::make(t.length(), 0.0)
   for i in 0..<t.length() {
     t[i] = t[i] * factor
@@ -743,6 +821,7 @@ fn optical_grid(
   input : Spectrum,
   denominator : Double,
   residuals~ : Bool = false,
+  measured~ : Bool = true,
 ) -> (Array[BigInt], BigInt) raise SpectralError {
   let source = input.sample_grid()
   let e = if source.exponent < 0 { source.exponent } else { 0 }
@@ -753,13 +832,13 @@ fn optical_grid(
   let mut full = grid_integer(denominator, e) * source.divisor
   let mut observed = false
   for i in 0..<input.length() {
-    if input.values[i] == denominator && (!observed || t[i] > full) {
+    if measured && input.values[i] == denominator && (!observed || t[i] > full) {
       full = t[i]
       observed = true
     }
   }
   for i in 0..<input.length() {
-    if input.values[i] == denominator {
+    if measured && input.values[i] == denominator {
       t[i] = full
     }
     // Internal inverses of signed absorbance residuals can exceed full
@@ -916,7 +995,17 @@ fn Spectrum::optical_result(
   percent~ : Bool,
   measured~ : Bool = false,
 ) -> Spectrum raise SpectralError {
-  let source = { ..input, optical: None, }
+  // Only absorbance carries an absorbance calibration. In particular a
+  // fresh measurement in a different role must not inherit the prior one.
+  let source = {
+    ..input,
+    optical: None,
+    calibration: if from_absorbance {
+      input.calibration
+    } else {
+      None
+    },
+  }
   // A later gain can bring a subnormal transmission back into the normal
   // range, but cannot undo the quantization. Commit the actual reading
   // on both grids now, preserving all unaffected channels independently.
@@ -959,6 +1048,11 @@ fn Spectrum::optical_result(
   }
   {
     ..self,
+    calibration: if from_absorbance {
+      None
+    } else {
+      self.calibration
+    },
     optical: Some({ input: source, from_absorbance, percent, measured, }),
   }
 }
@@ -1538,6 +1632,7 @@ pub fn transmittance(
         } else {
           1.0
         },
+        measured=origin.measured,
       )
       let y = Array::make(input.length(), 0.0)
       for i in 0..<input.length() {

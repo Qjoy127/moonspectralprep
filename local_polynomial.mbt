@@ -233,13 +233,19 @@ pub fn median_filter(
   input : Spectrum,
   window~ : Int32 = 5,
 ) -> Spectrum raise SpectralError {
-  let result = median_values(input, window)
+  let filtered = median_values(input, window)
+  let result = if input.calibration is Some(c) {
+    let reference = median_values(c.reference, window)
+    { ..filtered, calibration: Some({ ..c, reference, }), }
+  } else {
+    filtered
+  }
   guard input.optical is Some(origin) && !origin.incomplete() else {
     return result
   }
   // The middle order statistic of an odd window commutes with both
   // increasing and decreasing pointwise maps, including at shifted edges.
-  let source = median_values(origin.input, window)
+  let source = median_filter(origin.input, window~)
   { ..result, optical: Some({ ..origin, input: source, }), }
 }
 
