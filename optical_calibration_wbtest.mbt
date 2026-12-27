@@ -133,3 +133,112 @@ test "fractional offsets commute with a common nondecimal transmission gain" {
     ])
   }
 }
+
+///|
+test "reference divided by blank preserves exact lines and a real peak" {
+  let blank = spectrum([500.0, 550.0, 600.0], [100.0, 40.0, 25.0])
+  let convert = [Absorbance(true), Affine(-1.0, 1.0), Transmittance(true)]
+  let detrend = PolynomialBaseline([true, false, true], 1)
+  let bg = [10.0, 25.0, 40.0]
+  let raw = pipeline(convert).run(blank).spectrum
+  assert_eq(raw.subtract_baseline(bg).values(), [0.0, 0.0, 0.0])
+  for norm in [UnitVector, RangeNormalize, Snv] {
+    expect_degenerate(blank, [..convert, detrend, norm])
+  }
+  let peak = blank.with_values([100.0, 31.25, 25.0])
+  let p = pipeline_from_json(
+    @json.parse(pipeline([..convert, detrend]).to_json().stringify()),
+  )
+  assert_eq(p.run(peak).spectrum.values(), [0.0, 7.0, 0.0])
+  let weak = blank.with_values([100.0, 39.99999999999999, 25.0])
+  assert_eq(unit_vector(p.run(weak).spectrum).values(), [0.0, 1.0, 0.0])
+}
+
+///|
+test "integer path length changes keep a linear transmission blank" {
+  let path = spectrum([0.0, 1047552.0, 1048575.0], [1.0, 0.5, 0.25])
+  let ops = [Absorbance(false), Affine(10.0, 0.0), Transmittance(false)]
+  let baseline = [1.0, 0.0009765625, 0.00000095367431640625]
+  let raw = pipeline(ops).run(path).spectrum
+  expect_degenerate(raw.subtract_baseline(baseline), [UnitVector])
+  expect_degenerate(
+    path,
+    [..ops, PolynomialBaseline([true, false, true], 1), Snv],
+  )
+  for k in [9, 11, 16, 31, 64, 128] {
+    let y = transmittance(
+      affine_intensity(absorbance(path), k.to_double(), 0.0),
+      percent=true,
+    )
+    let d = 1N << k
+    expect_degenerate(
+      y.subtract_baseline([
+        100.0,
+        grid_value(100N, d, 0),
+        grid_value(100N, d * d, 0),
+      ]),
+      [UnitVector],
+    )
+  }
+}
+
+///|
+test "reciprocal powers and roots cancel decimal reference factors" {
+  let s = spectrum([0.0, 1.0, 2.0], [100.0, 25.0, 6.25])
+  for
+    (k, b, reference) in [
+      (-0.5, 1.0, [10.0, 20.0, 40.0]),
+      (-2.0, 3.0, [0.1, 1.6, 25.6]),
+    ] {
+    let t = transmittance(
+      affine_intensity(absorbance(s, percent=true), k, b),
+      percent=true,
+    )
+    assert_eq(t.values(), reference)
+    let scaled = if k == -2.0 { affine_intensity(t, 10.0, 0.0) } else { t }
+    let bg = if k == -2.0 { [1.0, 16.0, 256.0] } else { reference }
+    expect_degenerate(scaled.subtract_baseline(bg), [UnitVector])
+  }
+}
+
+///|
+test "exact sample deviation leaves a physical zero after SNV and offset" {
+  let s = spectrum([500.0, 510.0, 520.0, 530.0], [1.0, 5.0, 1.0, 1.0])
+  let steps = [Snv, Affine(1.0, 0.5)]
+  assert_eq(pipeline(steps).run(s).spectrum.values(), [0.0, 2.0, 0.0, 0.0])
+  assert_eq(pipeline([..steps, Transmittance(true)]).run(s).spectrum.values(), [
+    100.0, 1.0, 100.0, 100.0,
+  ])
+  ignore(pipeline([..steps, Snip(1, true, true)]).run(s))
+}
+
+///|
+test "exact Euclidean norm cannot turn dark channels into transmission" {
+  let s = spectrum(regular_axis(400.0, 600.0, 5), [3.0, 2.0, 1.0, 1.0, 1.0])
+  let u = unit_vector(s)
+  expect_degenerate(u.subtract_baseline([0.75, 0.5, 0.25, 0.25, 0.25]), [
+    UnitVector,
+  ])
+  let dark = crop(affine_intensity(u, 1.0, -0.25), 500.0, 600.0)
+  assert_true(
+    try absorbance(dark) catch {
+      Invalid(_) => true
+      e => raise e
+    } noraise {
+      _ => false
+    },
+  )
+}
+
+///|
+test "a measured curve cancels a common calibration before exponentiation" {
+  let t = spectrum([0.0, 1.0, 2.0], [25.0, 50.0, 7.5])
+  for k in [0.125, 0.25, 0.5, 0.75, -0.5] {
+    let a = affine_intensity(absorbance(t, percent=true), 1.0, k)
+    let net = a.subtract_baseline([k, k, k + 1.0])
+    let restored = transmittance(net, percent=true)
+    expect_degenerate(restored.subtract_baseline([25.0, 50.0, 75.0]), [
+      UnitVector,
+    ])
+  }
+}

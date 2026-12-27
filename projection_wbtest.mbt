@@ -790,7 +790,8 @@ test "a constant nonzero subset of a curved fit has a valid unit vector" {
   let q = local_polynomial(s, window=5, degree=3)
   let subset = resample(q, [0.0, 2.0, 4.0])
   assert_eq(subset.values(), Array::make(3, 1.0))
-  assert_eq(unit_vector(subset).values(), Array::make(3, 1.0 / 3.0.sqrt()))
+  // Round 1/sqrt(3) once, not the square root and then its reciprocal.
+  assert_eq(unit_vector(subset).values(), Array::make(3, 0.5773502691896257))
   expect_degenerate(subset, [RangeNormalize])
   expect_degenerate(subset, [Snv])
   let grid = regular_axis(0.0, 4.0, 9)
@@ -1862,4 +1863,55 @@ test "certified decimal optical gain is validated without a binary preview" {
       e => raise e
     },
   )
+}
+
+///|
+test "one noisy edge window retains its polynomial across distant appends" {
+  for (window, degree, n) in [(7, 2, 21), (9, 2, 23), (11, 4, 14), (15, 6, 27)] {
+    for count in [n - 1, n, 47] {
+      let x = Array::makei(count, i => {
+        i.to_double() + 0.01 * (i * i % 13).to_double()
+      })
+      let y = Array::makei(count, i => (2 * (i * 7 % 5)).to_double())
+      for flip in [false, true] {
+        let input = if flip {
+          spectrum(
+            Array::makei(count, i => -x[count - 1 - i]),
+            Array::makei(count, i => y[count - 1 - i]),
+          )
+        } else {
+          spectrum(x, y)
+        }
+        let edge = x[window / 2]
+        let steps = [
+          LocalPolynomial(window, degree, 0),
+          if flip {
+            Crop(-edge, 0.0)
+          } else {
+            Crop(0.0, edge)
+          },
+          LocalPolynomial(degree + 1, degree, degree),
+          RangeNormalize,
+        ]
+        expect_degenerate(input, steps)
+      }
+    }
+  }
+}
+
+///|
+test "distant determinants cannot round away a real derivative or area on a large DC offset" {
+  for n in [12, 13, 14, 35] {
+    let x = Array::makei(n, i => i.to_double() + 0.01 * (i * i % 13).to_double())
+    for dc in [0.0, 9007199254740992.0] {
+      let y = Array::makei(n, i => dc + (2 * (i * 7 % 5)).to_double())
+      let s = local_polynomial(spectrum(x, y), window=7, degree=3)
+      let d = local_polynomial(s, window=5, degree=2, derivative=1)
+      assert_eq(d.values()[0], 5.3560315910864436)
+      assert_eq(
+        integrate_band(s, 0.0, 3.09, remove_chord=true).area,
+        6.893306230996283,
+      )
+    }
+  }
 }

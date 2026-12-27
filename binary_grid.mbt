@@ -153,13 +153,15 @@ fn grid_gcd(left : BigInt, right : BigInt) -> BigInt {
 // group or none of it; a distant mesh or a reversal cannot choose winners
 // by traversal order. The number of groups is bounded independently of
 // sample count. A zero denominator marks a channel whose exact sum did
-// not fit. It and any other excluded fractions retain the stored Double.
+// not fit. Other excluded fractions still carry guard bits: substituting
+// the public Double here can discard a peak on a large constant offset.
 fn Spectrum::use_fractions(
   self : Spectrum,
   values : Array[BigInt],
   denominators : Array[BigInt],
   unit : Int32,
   reserved : BigInt,
+  predictions? : Array[GridPolynomial?],
 ) -> Spectrum {
   let groups : Array[BigInt?] = Array::make(4097, Some(1N))
   for d in denominators {
@@ -179,13 +181,58 @@ fn Spectrum::use_fractions(
     }
   }
   let e = grid_exponent(self.values)
-  let exponent = if e < unit { e } else { unit }
+  let mut exponent = if e < unit { e } else { unit }
+  let excluded = fn(d : BigInt) { !d.is_zero() && !(divisor % d).is_zero() }
+  if denominators.any(excluded) {
+    // On a shifted edge, many predictions come from one polynomial.
+    // Round its coefficients, not each point, so the highest derivative
+    // is still constant. Allow for every power of the integer abscissa.
+    let mut growth = 0
+    if predictions is Some(points) {
+      for i in 0..<points.length() {
+        guard points[i] is Some(p) && excluded(denominators[i]) else {
+          continue
+        }
+        let x = grid_integer(self.axis[i], p.x_exp)
+        let bits = x.abs().bit_length() * (p.coefficients.length() - 1)
+        if bits > growth {
+          growth = bits
+        }
+      }
+    }
+    exponent = exponent - 160 - growth
+  }
   for i in 0..<values.length() {
     let d = denominators[i]
-    values[i] = if !d.is_zero() && (divisor % d).is_zero() {
+    values[i] = if d.is_zero() {
+      grid_integer(self.values[i], exponent) * divisor
+    } else if !excluded(d) {
       (values[i] * (divisor / d)) << (unit - exponent)
     } else {
-      grid_integer(self.values[i], exponent) * divisor
+      let nearest = fn(v : BigInt, den : BigInt) {
+        let a = (v.abs() + den / 2N) / den
+        if v < 0N {
+          -a
+        } else {
+          a
+        }
+      }
+      let v = if predictions is Some(points) && points[i] is Some(p) {
+        let scale = divisor << (p.y_exp - exponent)
+        let c = p.coefficients.map(a => nearest(a * scale, p.denominator))
+        evaluate_grid(c, grid_integer(self.axis[i], p.x_exp))
+      } else {
+        nearest((values[i] * divisor) << (unit - exponent), d)
+      }
+      // A tie at a public rounding boundary must keep the same reading.
+      let same = try grid_value(v, divisor, exponent) == self.values[i] catch {
+        _ => false
+      }
+      if same {
+        v
+      } else {
+        grid_integer(self.values[i], exponent) * divisor
+      }
     }
   }
   { ..self, precise: Some({ values, divisor, exponent, }), lines: [], }
@@ -298,7 +345,7 @@ fn Spectrum::retain_predictions(
     values[i] = v / g
     denominators[i] = p.denominator / g
   }
-  self.retain_fractions(values, denominators, unit)
+  self.retain_fractions(values, denominators, unit, predictions=points)
 }
 
 ///|
@@ -311,6 +358,7 @@ fn Spectrum::retain_fractions(
   values : Array[BigInt],
   denominators : Array[BigInt],
   unit : Int32,
+  predictions? : Array[GridPolynomial?],
 ) -> Spectrum {
   let n = self.length()
   let xe = grid_exponent(self.axis)
@@ -353,7 +401,7 @@ fn Spectrum::retain_fractions(
       divisor = next
     }
   }
-  self.use_fractions(values, denominators, unit, divisor)
+  self.use_fractions(values, denominators, unit, divisor, predictions?)
 }
 
 ///|

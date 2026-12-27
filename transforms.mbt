@@ -371,11 +371,14 @@ fn OpticalCalibration::transmission_power(
   self : OpticalCalibration,
   unit : Double,
 ) -> Spectrum? raise SpectralError {
-  // Bound numerator and denominator of the dyadic exponent independently.
+  // Bound the size of the actual powers, not the path length in mm.
+  // A negative slope reverses the ratio *after* radical cancellation.
+  // Never materialize an unphysical intermediate reciprocal as a Double.
   let h = grid_gcd(self.slope.abs(), self.divisor)
-  let power = self.slope / h
+  let reciprocal = self.slope < 0N
+  let power = self.slope.abs() / h
   let root = self.divisor / h
-  if power < 1N || power > 8N || root > 8N || root > 8N * power {
+  if power < 1N || power > 4096N || root > 1024N {
     return None
   }
   let source = self.reference
@@ -395,14 +398,15 @@ fn OpticalCalibration::transmission_power(
     t[i] = t[i] / common
   }
   let q = root.to_int()
-  if d.bit_length() * power.to_int() > 4096 * q {
+  if (d.bit_length() - 1) * power.to_int() >= 4096 * q ||
+    d.bit_length() * power.to_int() > 32768 {
     return None
   }
   let mut factor = if unit == 100.0 { 100N } else { 1N }
   let mut denominator = 1N
   // A decimal offset may cancel a radical in the measured fraction:
   // sqrt(0.1)*10^(-0.5) is exactly 0.1, not two rounded factors.
-  let decimal = self.shift * root
+  let decimal = (if reciprocal { -self.shift } else { self.shift }) * root
   let mut multiplier = 1N
   let mut divisor = 1N
   if decimal % self.divisor == 0N && decimal.abs() <= 1024N * self.divisor {
@@ -455,6 +459,21 @@ fn OpticalCalibration::transmission_power(
     for i in 0..<t.length() {
       t[i] = t[i].pow(power) * multiplier
     }
+  }
+  if reciprocal {
+    // The reciprocal has a different denominator in each channel.
+    // Reduce before choosing a common grid, including the unit exactly once.
+    let v = d * factor
+    let den = Array::make(t.length(), 1N)
+    let y = Array::make(t.length(), 0.0)
+    for i in 0..<t.length() {
+      let bottom = t[i] * denominator
+      let g = grid_gcd(v, bottom)
+      t[i] = v / g
+      den[i] = bottom / g
+      y[i] = grid_value(t[i], den[i], 0)
+    }
+    return Some(source.with_values(y).use_fractions(t, den, 0, 1N))
   }
   d = d * denominator
   if d.bit_length() > 4096 {
@@ -534,12 +553,12 @@ fn Spectrum::normalize_grid(
   }
   let n = if center { BigInt::from_int(self.length()) } else { 1N }
   let offset = if range { low } else { total }
-  let (divisor, exponent) = if range {
+  let (divisor, exponent, weight) = if range {
     // A precise crop or affine map can hide real variation in the rounded values.
     if low == high {
       raise Numerical("constant spectrum has no range")
     }
-    (high - low, 0)
+    (high - low, 0, 1N)
   } else {
     if center && low == high {
       raise Numerical("SNV requires nonconstant intensities")
@@ -550,36 +569,42 @@ fn Spectrum::normalize_grid(
     if peak.is_zero() {
       raise Numerical("cannot normalize a zero spectrum")
     }
-    // Only round the dimensionless norm, even for subnormal samples.
-    // sum((n*y - total)^2) = n * (n * squares - total^2).
-    let norm2 = if center {
+    // For SNV the squared norm of n*y - sum is n*variance/(n-1).
+    // Rationalize that denominator before the square root. Dividing by a
+    // peak first can make even the exact norm 4 into 3 * rounded(4/3).
+    let (radicand, weight) = if center {
       let variance = n * squares - total * total
       if variance * 10000000000000000000000000000N <= (n - 1N) * squares {
         raise Numerical(
           "SNV rejects near-constant intensities (sample deviation <= 1e-14 times RMS)",
         )
       }
-      grid_value(n * variance, (n - 1N) * peak * peak, 0)
+      (n * variance * (n - 1N), n - 1N)
     } else {
-      grid_value(squares, peak * peak, 0)
+      (squares, 1N)
     }
-    let norm = norm2.sqrt()
-    let e = grid_exponent([norm])
-    (peak * grid_integer(norm, e), -e)
+    let root = integer_root(radicand)
+    if root * root == radicand {
+      (root, 0, weight)
+    } else {
+      (integer_root(radicand << 384), 192, weight)
+    }
   }
+  let slope = n * weight
+  let shift = -offset * weight
   if source.projection is Some(p) {
-    return p.mapped(n, -offset, divisor, exponent).sample(self.axis)
+    return p.mapped(slope, shift, divisor, exponent).sample(self.axis)
   }
   if !range && !self.lines.is_empty() {
     return self.map_sections(
-      n * grid.divisor,
+      slope * grid.divisor,
       exponent - grid.exponent,
-      -offset,
+      shift,
       exponent,
       divisor,
     )
   }
-  let values = raw.map(fn(v) { n * v - offset })
+  let values = raw.map(fn(v) { slope * v + shift })
   let y = Array::make(self.length(), 0.0)
   for i in 0..<self.length() {
     y[i] = grid_value(values[i], divisor, exponent)
@@ -1302,6 +1327,44 @@ fn Spectrum::after_measured_baseline(
   input : Spectrum,
   baseline : Array[Double],
 ) -> Spectrum raise SpectralError {
+  // Subtract each measured offset on the original calibration grid.
+  // A common shift in both A and B must cancel before evaluating 10^(B-A),
+  // even if the intermediate A had no physical inverse on its own.
+  if input.calibration is Some(c) {
+    let unit = if c.percent { 100.0 } else { 1.0 }
+    let unshifted = { ..c, shift: 0N, }
+    let reference = if c.slope == c.divisor {
+      Some(c.reference)
+    } else {
+      unshifted.transmission_power(unit) catch {
+        Invalid(_) | Numerical(_) => None
+        err => raise err
+      }
+    }
+    if reference is Some(t) && t.values.all(v => v >= 2.2250738585072014e-308) {
+      let (v, full) = optical_grid(
+        t,
+        unit,
+        residuals=true,
+        measured=c.measured && c.slope == c.divisor,
+      )
+      let d = Array::make(self.length(), full)
+      let e = grid_exponent(baseline)
+      let scale = if e < 0 { -e } else { 0 }
+      let divisor = c.divisor << scale
+      let ln10 = 3N * transmission_ln(2N, 1N) + transmission_ln(5N, 4N)
+      for i in 0..<self.length() {
+        let delta = (c.shift << scale) -
+          grid_integer(baseline[i], -scale) * c.divisor
+        if !delta.is_zero() {
+          let (a, b) = inverse_fraction(delta, divisor, ln10)
+          v[i] = v[i] * a
+          d[i] = d[i] * b
+        }
+      }
+      return self.cache_inverse(v, d, self.sample_grid(), c.percent)
+    }
+  }
   guard input.optical is Some(origin) else { return self }
   let unit = if origin.percent { 100.0 } else { 1.0 }
   if origin.from_absorbance {
