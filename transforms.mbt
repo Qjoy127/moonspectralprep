@@ -133,19 +133,30 @@ pub fn affine_intensity(
         a
       }
     }
-    return calibrated.optical_result(
+    let converted = calibrated.optical_result(
       shifted,
       from_absorbance=true,
       percent=origin.percent,
       measured=origin.measured,
     )
+    if origin.measured || converted.values.any(v => v < 2.2250738585072014e-308) {
+      return converted
+    }
+    // Keep the common source of differently amplified replicates.
+    let e = grid_exponent([scale, 1.0])
+    let anchor = if multiplier == divisor {
+      transmission_reference(input).scaled(grid_integer(scale, e), 1N << -e)
+    } else {
+      transmission_reference(input).scaled(multiplier, divisor)
+    }
+    return { ..converted, transmission: Some(anchor), }
   }
   let result = affine_values(input, scale, offset)
   if !origin.from_absorbance &&
     !origin.incomplete() &&
     input.values.all(fn(a) { a >= 0.0 }) {
     let initial : OpticalCalibration = {
-      reference: { ..origin.input, transmission: None, },
+      reference: origin.input.calibration_reference(),
       measured: origin.measured,
       percent: origin.percent,
       slope: 1N,
@@ -155,6 +166,21 @@ pub fn affine_intensity(
     return initial.apply(result, scale, offset)
   }
   result
+}
+
+///|
+// Keep the pending dark correction across an absorbance calibration,
+// but never chain references to older calibrations.
+fn Spectrum::calibration_reference(self : Spectrum) -> Spectrum {
+  guard self.transmission is Some(anchor) &&
+    anchor.source.optical is Some(origin) else {
+    return self
+  }
+  let source = {
+    ..anchor.source,
+    optical: Some({ ..origin, input: { ..origin.input, calibration: None, }, }),
+  }
+  { ..self, transmission: Some({ ..anchor, source, }), }
 }
 
 ///|
@@ -185,11 +211,19 @@ fn TransmissionReference::calibrate(
     let oe = grid_exponent([offset])
     input.map_sections(num, 0, grid_integer(offset, oe) * den, oe, den)
   }
+  result.reconcile_transmission(self.scaled(num, den))
+}
+
+///|
+fn TransmissionReference::scaled(
+  self : TransmissionReference,
+  num : BigInt,
+  den : BigInt,
+) -> TransmissionReference {
   let top = self.factor * num
   let bottom = self.divisor * den
   let g = grid_gcd(top.abs(), bottom)
-  let anchor = { ..self, factor: top / g, divisor: bottom / g, }
-  result.reconcile_transmission(anchor)
+  { ..self, factor: top / g, divisor: bottom / g, }
 }
 
 ///|
@@ -201,6 +235,7 @@ fn Spectrum::reconcile_transmission(
 ) -> Spectrum raise SpectralError {
   guard anchor.source.optical is Some(origin) &&
     origin.from_absorbance &&
+    !anchor.factor.is_zero() &&
     anchor.factor.abs().bit_length() <= 4096 &&
     anchor.divisor.bit_length() <= 4096 else {
     return self
@@ -235,12 +270,17 @@ fn Spectrum::reconcile_transmission(
     origin.input.shift_absorbance(delta[0], ln10)
   }
   if all {
-    return self.optical_result(
+    let result = self.optical_result(
       inverse,
       from_absorbance=true,
       percent=origin.percent,
       measured=origin.measured,
     )
+    if anchor.factor == anchor.divisor ||
+      self.values.any(v => v < 2.2250738585072014e-308) {
+      return result
+    }
+    return { ..result, transmission: Some({ ..anchor, uniform: true, }), }
   }
   let measured = measured_absorbance(
     self,
@@ -597,7 +637,20 @@ fn OpticalCalibration::transmission_power(
     y[i] = grid_value(t[i], d, e)
   }
   let grid = { values: t, divisor: d, exponent: e, }
-  Some({ ..source.with_values(y), precise: Some(grid), })
+  let result = { ..source.with_values(y), precise: Some(grid), }
+  // Adding a common absorbance offset multiplies the whole corrected
+  // transmission, including its dark term. Powers are not affine.
+  if self.slope == self.divisor && source.transmission is Some(anchor) {
+    let gain = anchor.scaled(
+      multiplier * factor,
+      divisor * denominator * (if unit == 100.0 { 100N } else { 1N }),
+    )
+    if gain.factor.abs().bit_length() <= 4096 &&
+      gain.divisor.bit_length() <= 4096 {
+      return Some({ ..result, transmission: Some(gain), })
+    }
+  }
+  Some(result)
 }
 
 ///|
@@ -703,25 +756,36 @@ fn Spectrum::normalize_grid(
   }
   let slope = n * weight
   let shift = -offset * weight
-  if source.projection is Some(p) {
-    return p.mapped(slope, shift, divisor, exponent).sample(self.axis)
-  }
-  if !range && !self.lines.is_empty() {
-    return self.map_sections(
+  let result = if source.projection is Some(p) {
+    p.mapped(slope, shift, divisor, exponent).sample(self.axis)
+  } else if !range && !self.lines.is_empty() {
+    self.map_sections(
       slope * grid.divisor,
       exponent - grid.exponent,
       shift,
       exponent,
       divisor,
     )
+  } else {
+    let values = raw.map(fn(v) { slope * v + shift })
+    let y = values.map(v => grid_value(v, divisor, exponent))
+    { ..self.with_values(y), precise: Some({ values, exponent, divisor, }), }
   }
-  let values = raw.map(fn(v) { slope * v + shift })
-  let y = Array::make(self.length(), 0.0)
-  for i in 0..<self.length() {
-    y[i] = grid_value(values[i], divisor, exponent)
+  // Normalization is itself affine on this grid. A later calibration
+  // may cancel the offset exactly, even though the normalized minimum
+  // has no logarithm. Never infer that cancellation from displayed T.
+  let anchor = transmission_reference(self)
+  guard anchor.source.optical is Some(origin) && origin.from_absorbance else {
+    return result
   }
-  let result = self.with_values(y)
-  { ..result, precise: Some({ values, exponent, divisor, }), }
+  let k = exponent - grid.exponent
+  let num = slope * grid.divisor
+  let gain = if k >= 0 {
+    anchor.scaled(num << k, divisor)
+  } else {
+    anchor.scaled(num, divisor << -k)
+  }
+  result.reconcile_transmission(gain)
 }
 
 ///|
@@ -745,6 +809,9 @@ fn Spectrum::after_transmission_gain(
   self : Spectrum,
   source : Spectrum,
 ) -> Spectrum raise SpectralError {
+  if self.transmission is Some(_) || self.optical is Some(_) {
+    return self
+  }
   guard source.optical is Some(origin) && origin.from_absorbance else {
     return self
   }

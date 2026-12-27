@@ -146,18 +146,22 @@ fn Spectrum::mean_inverse(
   self : Spectrum,
   batch : Array[Spectrum],
 ) -> Spectrum raise SpectralError {
-  // Averaging dark corrections on the same transmission grid is still
-  // a dark correction. Require the same unrounded forward AND inverse
-  // samples: equal displayed transmissions alone are insufficient.
-  if batch[0].transmission is Some(anchor) &&
-    anchor.source.optical is Some(base) {
+  // The mean of affine corrections to a common measurement is an
+  // affine correction with the mean gain, including untouched samples.
+  // Compare both unrounded grids: equal displayed T is insufficient.
+  let anchor = transmission_reference(batch[0])
+  if anchor.source.optical is Some(base) &&
+    base.from_absorbance &&
+    batch.any(s => s.transmission is Some(_)) {
     let t = anchor.source.sample_grid()
     let a = base.input.sample_grid()
     let mut uniform = true
+    let mut num = 0N
+    let mut den = 1N
     for sample in batch {
-      guard sample.transmission is Some(other) &&
-        other.factor * anchor.divisor == anchor.factor * other.divisor &&
-        other.source.optical is Some(src) &&
+      let other = transmission_reference(sample)
+      guard other.source.optical is Some(src) &&
+        src.from_absorbance &&
         src.percent == base.percent &&
         src.measured == base.measured else {
         return self
@@ -172,9 +176,24 @@ fn Spectrum::mean_inverse(
         a.divisor != b.divisor {
         return self
       }
+      guard common_divisor(den, other.divisor) is Some(next) else {
+        return self
+      }
+      num = num * (next / den) + other.factor * (next / other.divisor)
+      den = next
       uniform = uniform && other.uniform
     }
-    return self.reconcile_transmission({ ..anchor, uniform, })
+    let d = den * BigInt::from_int(batch.length())
+    if num.is_zero() {
+      return self
+    }
+    let h = grid_gcd(num.abs(), d)
+    return self.reconcile_transmission({
+      ..anchor,
+      factor: num / h,
+      divisor: d / h,
+      uniform,
+    })
   }
   guard batch[0].optical is Some(first) else { return self }
   // Averaging repeated copies is the identity in either direction. Check

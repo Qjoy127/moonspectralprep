@@ -476,3 +476,91 @@ test "a physical conversion in between opposite corrections is reversible" {
     ])
   }
 }
+
+///|
+test "reversing a transmission span has no normalized absorption peak" {
+  for per in [false, true] {
+    for i in 1..<16 {
+      let x = [1000.0, 1000.0 + i.to_double(), 1016.0]
+      let v = i.to_double() / 16.0
+      let s = spectrum(x, [0.0, v, 1.0])
+      let steps = [
+        Transmittance(per),
+        RangeNormalize,
+        Affine(90.0, 10.0),
+        Absorbance(true),
+        PolynomialBaseline([true, false, true], 1),
+      ]
+      expect_degenerate(s, [..steps, RangeNormalize])
+      expect_degenerate(s, [..steps, UnitVector])
+      let next = (v.reinterpret_as_uint64() + 1UL).reinterpret_as_double()
+      let real = pipeline(steps).run(s.with_values([0.0, next, 1.0])).spectrum
+      assert_eq(real.values(), [0.0, next - v, 0.0])
+    }
+  }
+}
+
+///|
+test "dark compensation commutes with a decimal path attenuation" {
+  let s = spectrum([1000.0, 1001.0, 1008.0], [0.0, 0.125, 1.0])
+  for k in [0.5, 1.0] {
+    let steps = [
+      Transmittance(true),
+      Affine(k, -5.0 * k),
+      Absorbance(true),
+      Affine(1.0, 1.0),
+      Transmittance(true),
+      Affine(1.0, 0.5 * k),
+      Absorbance(true),
+    ]
+    expect_degenerate(
+      s,
+      [..steps, PolynomialBaseline([true, false, true], 1), Snv],
+    )
+    expect_degenerate(s, [..steps, LocalPolynomial(3, 2, 1), RangeNormalize])
+  }
+}
+
+///|
+test "mixed transmission gains preserve the common input and weak peaks" {
+  let x = regular_axis(0.0, 4.0, 5)
+  for y in [[0.125, 0.25, 0.375, 0.5, 0.625], [0.0, 0.0, 1.0e-20, 0.0, 0.0]] {
+    let s = spectrum(x, y)
+    let t = transmittance(s)
+    let moved = affine_intensity(t, 1.0, 0.125)
+    for pair in [[t, moved], [moved, t]] {
+      let restored = affine_intensity(
+        summarize_batch(pair).mean_spectrum,
+        1.0,
+        -0.0625,
+      )
+      assert_eq(absorbance(restored).values(), y)
+      assert_eq(
+        snip(absorbance(restored), half_window=1).corrected,
+        snip(s, half_window=1).corrected,
+      )
+    }
+  }
+}
+
+///|
+test "unequal gains and opposite offsets can cancel in a batch" {
+  let x = regular_axis(0.0, 4.0, 5)
+  let a = spectrum(x, [0.125, 0.25, 0.375, 0.5, 0.625])
+  let t = transmittance(a)
+  for offset in [0.0, 0.125] {
+    let lo = affine_intensity(t, 0.5, offset)
+    let hi = affine_intensity(t, 1.5, -offset)
+    let s = summarize_batch([lo, hi]).mean_spectrum
+    expect_degenerate(s, [
+      Absorbance(false),
+      Snip(1, true, false),
+      RangeNormalize,
+    ])
+  }
+  let flat = transmittance(a.with_values(Array::make(5, 0.0)))
+  let split = summarize_batch([affine_intensity(flat, -1.0, 1.0), flat]).mean_spectrum
+  assert_true(
+    (absorbance(split).values()[0] - 0.3010299956639812).abs() < 1.0e-15,
+  )
+}

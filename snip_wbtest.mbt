@@ -114,3 +114,50 @@ test "raw SNIP retains an exact progression of peak heights" {
 test "count SNIP retains an exact progression of peak heights" {
   check_snip_peaks(true)
 }
+
+///|
+test "calibrated count ramps retain nonlinear curvature beneath a level ulp" {
+  let x = [0.0, 1.0, 2.0]
+  let base = 1329227995784915872903807060280344576.0 // 2^120
+  // Independent decimal evaluation of F inverse at the mean of F endpoints.
+  for
+    (step, expected) in [
+      (36893488147419103232.0, 518.0109656684459),
+      (221360928884514619392.0, 18648.39476406405),
+      (368934881474191032320.0, 51801.09656684458),
+    ] {
+    let s = affine_intensity(spectrum(x, [0.0, 1.0, 2.0]), step, base)
+    let r = snip(s, half_window=1, count_transform=true)
+    assert_true((r.corrected[1] / expected - 1.0).abs() < 1.0e-12)
+    assert_eq(snip(s, half_window=1).corrected, [0.0, 0.0, 0.0])
+  }
+}
+
+///|
+test "two count clipping radii retain fractional levels through integration" {
+  let base = 1329227995784915872903807060280344576.0
+  let unit = 295147905179352825856.0
+  let x = regular_axis(0.0, 6.0, 7)
+  let p = pipeline([Snip(2, true, true), Resample([0.0, 3.0, 6.0])])
+  for row in [[0, 10, 3, 2, 3, 10, 2], [2, 10, 3, 2, 3, 10, 0]] {
+    let s = spectrum(x, row.map(v => base + v.to_double() * unit))
+    let peak = p.run(s).spectrum
+    let m = integrate_band(peak, 0.0, 6.0, remove_chord=true)
+    assert_true((m.area / 149187.15811251238 - 1.0).abs() < 1.0e-12)
+    assert_eq(m.positive_centroid, Some(3.0))
+  }
+}
+
+///|
+test "symmetric count shoulders give unit band ratio after calibration" {
+  let a = spectrum(regular_axis(0.0, 4.0, 5), [0.0, 1.0, 2.0, 1.0, 0.0])
+  let p = pipeline([
+    Affine(36893488147419103232.0, 1329227995784915872903807060280344576.0),
+    Snip(1, true, true),
+  ])
+  let s = p.run(a).spectrum
+  assert_eq(
+    band_ratio(integrate_band(s, 0.0, 1.0), integrate_band(s, 3.0, 4.0)),
+    1.0,
+  )
+}
