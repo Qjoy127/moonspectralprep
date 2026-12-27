@@ -211,10 +211,18 @@ pub fn local_polynomial(
   }
   guard model is Some(poly) else {
     let result = input.with_values(output)
-    if shared is Some(_) && output.any(fn(y) { y != output[0] }) {
-      return { ..result, projection: shared, }
+    let fitted = if shared is Some(_) && output.any(fn(y) { y != output[0] }) {
+      { ..result, projection: shared, }
+    } else {
+      result.retain_grid(points)
     }
-    return result.retain_grid(points)
+    if derivative == 0 &&
+      input.optical is Some(origin) &&
+      !origin.from_absorbance &&
+      !origin.incomplete() {
+      return fitted.smoothed_inverse(origin, window, degree)
+    }
+    return fitted
   }
   if derivative == 0 {
     return if poly.coefficients.length() > 1 {
@@ -225,6 +233,80 @@ pub fn local_polynomial(
   }
   let derived = poly.differentiate(derivative)
   derived.sample(input.axis)
+}
+
+///|
+// A moving average of OD is a geometric mean of transmissions. Keep
+// the common radical until after dark subtraction and calibration.
+fn Spectrum::smoothed_inverse(
+  self : Spectrum,
+  origin : OpticalSource,
+  window : Int32,
+  degree : Int32,
+) -> Spectrum raise SpectralError {
+  let unit = if origin.percent { 100.0 } else { 1.0 }
+  let (t, full) = optical_grid(
+    origin.input,
+    unit,
+    residuals=true,
+    measured=origin.measured,
+  )
+  if full <= 0N || t.any(v => v <= 0N) {
+    return self
+  }
+  let n = self.length()
+  if degree == 0 {
+    let mut common = full
+    for v in t {
+      common = optical_gcd(common, v)
+    }
+    let high = full / common
+    let mut bits = high.bit_length()
+    for i in 0..<n {
+      t[i] = t[i] / common
+      if t[i].bit_length() > bits {
+        bits = t[i].bit_length()
+      }
+    }
+    if bits <= 4096 / window {
+      let scale = high.pow(BigInt::from_int(window))
+      let products = Array::make(n, 1N)
+      let mut product = 1N
+      for i in 0..<window {
+        product = product * t[i]
+      }
+      for i in 0..<n {
+        let right = i + window / 2
+        if right >= window && right < n {
+          product = product / t[right - window] * t[right]
+        }
+        products[i] = product
+      }
+      let average = if origin.measured {
+        product_absorbance(self.axis, products, scale, window)
+      } else {
+        self
+      }
+      return average.root_inverse(products, scale, window, origin.percent)
+    }
+    // Keep the scale in the same reduced units as the readings.
+    return self.projected_inverse(
+      t,
+      high,
+      Some((Array::make(n, true), degree)),
+      self.sample_grid(),
+      origin.percent,
+      smoothing=window,
+    )
+  }
+  self.projected_inverse(
+    t,
+    full,
+    Some((Array::make(n, true), degree)),
+    self.sample_grid(),
+    origin.percent,
+    smoothing=window,
+  )
 }
 
 ///|

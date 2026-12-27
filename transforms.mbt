@@ -747,11 +747,22 @@ fn Spectrum::normalize_grid(
     } else {
       (squares, 1N)
     }
-    let root = integer_root(radicand)
-    if root * root == radicand {
-      (root, 0, weight)
+    // Reduce to the primitive direction *before* approximating a root.
+    // Opposite responses then share the very same irrational factor,
+    // even when the raw spectra have different gains and DC offsets.
+    let mut common = peak
+    for v in raw {
+      common = grid_gcd(common, (n * v - offset).abs())
+      if common == 1N {
+        break
+      }
+    }
+    let norm = radicand / (common * common)
+    let root = integer_root(norm)
+    if root * root == norm {
+      (root * common, 0, weight)
     } else {
-      (integer_root(radicand << 384), 192, weight)
+      (integer_root(norm << 384) * common, 192, weight)
     }
   }
   let slope = n * weight
@@ -1094,6 +1105,9 @@ fn optical_logs(
   hi : Int32,
   out : Array[BigInt],
 ) -> Unit {
+  // A repeated reading is the same observation even across two local
+  // factor bases. Reuse its logarithm, not just its displayed Double.
+  let observed : Map[BigInt, BigInt] = Map([])
   optical_ranges(t, full, lo, hi, fn(start, stop, factors) {
     let logs = factors.map(fn(f) { optical_log(f, ln2) })
     let log_value = fn(v : BigInt) {
@@ -1118,6 +1132,10 @@ fn optical_logs(
     let reference = log_value(full)
     for i in start..<stop {
       let v = t[i]
+      if observed.get(v) is Some(previous) {
+        out[i] = previous
+        continue
+      }
       let delta = reference - log_value(v)
       out[i] = if delta.abs() < 1048576N && v != full {
         if v < full {
@@ -1128,6 +1146,7 @@ fn optical_logs(
       } else {
         delta
       }
+      observed[v] = out[i]
     }
   })
 }
@@ -1393,6 +1412,21 @@ fn measured_absorbance(
       }
     }
   }
+  let valid = if partial { Some(input.values) } else { None }
+  product_absorbance(input.axis, t, full, 1, valid?)
+}
+
+///|
+// A mean of measured absorbances is a single log of an exact product
+// divided by the count. Independent rounded logs need not add to zero.
+fn product_absorbance(
+  axis : Array[Double],
+  t : Array[BigInt],
+  full : BigInt,
+  count : Int32,
+  valid? : Array[Double],
+) -> Spectrum raise SpectralError {
+  let n = t.length()
   let ln2 = transmission_ln(2N, 1N)
   let ln10 = 3N * ln2 + transmission_ln(5N, 4N)
   let logs = Array::make(n, 0N)
@@ -1400,8 +1434,8 @@ fn measured_absorbance(
   // Join consecutive certified steps. An index-linear section may share
   // an interval with a physically linear one. Track their relative log
   // increments as fractions, then interpolate once between the endpoints.
-  let xe = grid_exponent(input.axis)
-  let x = input.axis.map(fn(v) { grid_integer(v, xe) })
+  let xe = grid_exponent(axis)
+  let x = axis.map(fn(v) { grid_integer(v, xe) })
   let a = Array::make(n, 1N)
   let d = Array::make(n, 1N)
   let mut left = 0
@@ -1411,11 +1445,12 @@ fn measured_absorbance(
     let last = i - 1
     if i < n &&
       (
-        !partial ||
+        valid is None ||
         (
-          input.values[i - 2] > 0.0 &&
-          input.values[last] > 0.0 &&
-          input.values[i] > 0.0
+          valid is Some(readings) &&
+          readings[i - 2] > 0.0 &&
+          readings[last] > 0.0 &&
+          readings[i] > 0.0
         )
       ) &&
       optical_steps(t[i - 2], t[last], t[i], x[last] - x[i - 2], x[i] - x[last])
@@ -1445,12 +1480,13 @@ fn measured_absorbance(
     common = 1N
     left = last
   }
+  let divisor = ln10 * BigInt::from_int(count)
   let y = Array::make(n, 0.0)
   for i in 0..<n {
-    d[i] = d[i] * ln10
+    d[i] = d[i] * divisor
     y[i] = grid_value(a[i], d[i], 0)
   }
-  spectrum(input.axis, y).use_fractions(a, d, 0, ln10)
+  spectrum(axis, y).use_fractions(a, d, 0, divisor)
 }
 
 ///|
@@ -1736,6 +1772,7 @@ fn Spectrum::projected_inverse(
   background : (Array[Bool], Int32)?,
   residual : SampleGrid,
   percent : Bool,
+  smoothing? : Int32,
 ) -> Spectrum raise SpectralError {
   guard background is Some((mask, degree)) else { return self }
   let axis = []
@@ -1753,11 +1790,15 @@ fn Spectrum::projected_inverse(
   factors.push(2N)
   let xe = grid_exponent(self.axis)
   let x = self.axis.map(fn(v) { grid_integer(v, xe) })
-  let v = t.copy()
-  let d = Array::make(t.length(), 1N)
+  // Baseline removal gives T / fitted(T); smoothing instead gives
+  // fitted(T) / full. Both use the identical linear projection in OD.
+  let smooth = smoothing is Some(_)
+  let window = smoothing.unwrap_or(axis.length())
+  let v = if smooth { Array::make(t.length(), 1N) } else { t.copy() }
+  let d = Array::make(t.length(), if smooth { full } else { 1N })
   let phase = Array::make(t.length(), 0N)
   let ln2 = transmission_ln(2N, 1N)
-  let mut divisor = 1N
+  let divisors = Array::make(t.length(), 1N)
   for f in factors {
     let powers = selected.map(fn(value) {
       if f == 2N {
@@ -1776,54 +1817,69 @@ fn Spectrum::projected_inverse(
     }
     // The same design matrix and grid yield the same determinant for
     // every column, including constant powers and irregular coordinates.
-    let model = moment_fit(axis, [], degree, xe, precise={
-      values: powers,
-      divisor: 1N,
-      exponent: 0,
-    }) catch {
-      _ => return self
-    }
-    divisor = model.denominator
-    // A mask may only expose perfect powers, e.g. 9 instead of 3.
-    // Reduce the basis once against the common exponent denominator:
-    // 9^(1/4) and 9^(3/4) differ by exactly 3, not by two independent
-    // rounded multipliers. No prime factorization of readings is needed.
-    if f.bit_length() > 4096 {
-      return self
-    }
-    let (base, multiplicity) = root_component(f, divisor)
-    let log = optical_log(base, ln2)
-    let limit = BigInt::from_int(4096 / base.bit_length())
-    for i in 0..<t.length() {
-      if d[i].is_zero() {
-        continue
-      }
-      let a = evaluate_grid(model.coefficients, x[i]) * multiplicity
-      let r = (a % divisor + divisor) % divisor
-      let whole = (a - r) / divisor
-      if whole.abs() > limit {
-        d[i] = 0N
-        continue
-      }
-      if whole < 0N {
-        v[i] = v[i] * base.pow(-whole)
+    for start in 0..<=(axis.length() - window) {
+      let band = if window == axis.length() {
+        axis
       } else {
-        d[i] = d[i] * base.pow(whole)
+        Array::makei(window, i => axis[start + i])
       }
-      if !r.is_zero() {
-        phase[i] = phase[i] + r * log
+      let model = moment_fit(band, [], degree, xe, start~, precise={
+        values: powers,
+        divisor: 1N,
+        exponent: 0,
+      }) catch {
+        _ => return self
       }
-      if d[i].bit_length() > 4096 || v[i].bit_length() > 4096 {
-        d[i] = 0N
+      let divisor = model.denominator
+      // A mask may only expose perfect powers, e.g. 9 instead of 3.
+      // Reduce the basis once against the common exponent denominator:
+      // 9^(1/4) and 9^(3/4) differ by exactly 3, not by two independent
+      // rounded multipliers. No prime factorization of readings is needed.
+      if f.bit_length() > 4096 {
+        return self
+      }
+      let (base, multiplicity) = root_component(f, divisor)
+      let log = optical_log(base, ln2)
+      let limit = BigInt::from_int(4096 / base.bit_length())
+      let left = if start == 0 { 0 } else { start + window / 2 }
+      let right = if start + window == axis.length() {
+        t.length()
+      } else {
+        start + window / 2 + 1
+      }
+      for i in left..<right {
+        divisors[i] = divisor
+        if d[i].is_zero() {
+          continue
+        }
+        let fitted = evaluate_grid(model.coefficients, x[i]) * multiplicity
+        let a = if smooth { -fitted } else { fitted }
+        let r = (a % divisor + divisor) % divisor
+        let whole = (a - r) / divisor
+        if whole.abs() > limit {
+          d[i] = 0N
+          continue
+        }
+        if whole < 0N {
+          v[i] = v[i] * base.pow(-whole)
+        } else {
+          d[i] = d[i] * base.pow(whole)
+        }
+        if !r.is_zero() {
+          phase[i] = phase[i] + r * log
+        }
+        if d[i].bit_length() > 4096 || v[i].bit_length() > 4096 {
+          d[i] = 0N
+        }
       }
     }
   }
   // Only the non-rational remainder needs an exponential. Equal phases
   // receive the same multiplier, keeping ratios exact across a crop.
   let ln10 = 3N * ln2 + transmission_ln(5N, 4N)
-  let scale = divisor * ln10
   for i in 0..<t.length() {
     if !d[i].is_zero() && !phase[i].is_zero() {
+      let scale = divisors[i] * ln10
       let k = phase[i] / scale
       if k > 1200N {
         d[i] = 0N

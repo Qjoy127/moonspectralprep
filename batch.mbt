@@ -149,57 +149,18 @@ fn Spectrum::mean_inverse(
   // The mean of affine corrections to a common measurement is an
   // affine correction with the mean gain, including untouched samples.
   // Compare both unrounded grids: equal displayed T is insufficient.
-  let anchor = transmission_reference(batch[0])
-  if anchor.source.optical is Some(base) &&
-    base.from_absorbance &&
-    batch.any(s => s.transmission is Some(_)) {
-    let t = anchor.source.sample_grid()
-    let a = base.input.sample_grid()
-    let mut uniform = true
-    let mut num = 0N
-    let mut den = 1N
-    for sample in batch {
-      let other = transmission_reference(sample)
-      guard other.source.optical is Some(src) &&
-        src.from_absorbance &&
-        src.percent == base.percent &&
-        src.measured == base.measured else {
-        return self
-      }
-      let u = other.source.sample_grid()
-      let b = src.input.sample_grid()
-      if t.values != u.values ||
-        t.exponent != u.exponent ||
-        t.divisor != u.divisor ||
-        a.values != b.values ||
-        a.exponent != b.exponent ||
-        a.divisor != b.divisor {
-        return self
-      }
-      guard common_divisor(den, other.divisor) is Some(next) else {
-        return self
-      }
-      num = num * (next / den) + other.factor * (next / other.divisor)
-      den = next
-      uniform = uniform && other.uniform
+  for sample in batch {
+    let anchor = transmission_reference(sample)
+    if anchor.source.optical is Some(base) && base.from_absorbance {
+      return self.mean_transmission(batch, anchor, base)
     }
-    let d = den * BigInt::from_int(batch.length())
-    if num.is_zero() {
-      return self
-    }
-    let h = grid_gcd(num.abs(), d)
-    return self.reconcile_transmission({
-      ..anchor,
-      factor: num / h,
-      divisor: d / h,
-      uniform,
-    })
   }
   guard batch[0].optical is Some(first) else { return self }
   // Averaging repeated copies is the identity in either direction. Check
   // exact grids, not rounded doubles, before reusing an inverse.
   let initial = first.input.sample_grid()
   let mut identical = true
+  let mut measured = true
   let mut bounded = true
   let products = Array::make(self.length(), 1N)
   let mut scale = 1N
@@ -208,6 +169,7 @@ fn Spectrum::mean_inverse(
       src.from_absorbance == first.from_absorbance else {
       return self
     }
+    measured = measured && src.measured && !src.incomplete()
     if identical {
       let g = src.input.sample_grid()
       identical = first.percent == src.percent &&
@@ -215,13 +177,18 @@ fn Spectrum::mean_inverse(
         initial.divisor == g.divisor &&
         initial.values == g.values
     }
-    if first.from_absorbance || !bounded {
+    if !bounded {
       continue
     }
     let unit = if src.percent { 100.0 } else { 1.0 }
     // A negative residual is allowed before averaging. Check the
     // physical domain on the mean, not on every member of the batch.
-    let (t, full) = optical_grid(src.input, unit, residuals=true)
+    let (t, full) = optical_grid(
+      src.input,
+      unit,
+      residuals=true,
+      measured=src.measured,
+    )
     let mut common = full
     for v in t {
       common = optical_gcd(common, v)
@@ -240,10 +207,95 @@ fn Spectrum::mean_inverse(
   if identical {
     return { ..self, optical: Some(first), calibration: batch[0].calibration, }
   }
-  if first.from_absorbance || !bounded || scale.bit_length() > 4096 {
+  if !bounded || scale.bit_length() > 4096 {
     return self
   }
-  self.root_inverse(products, scale, batch.length(), first.percent)
+  // Never reconstruct an arbitrary input absorbance from its rounded
+  // transmission. Only actual measurements define the logarithm here.
+  let average = if measured && products.all(v => v > 0N) {
+    product_absorbance(self.axis, products, scale, batch.length())
+  } else {
+    self
+  }
+  average.root_inverse(products, scale, batch.length(), first.percent)
+}
+
+///|
+// Compare values in common physical units, including any difference in
+// grid resolution. A fraction and a percentage can represent the same T.
+fn SampleGrid::same_scaled(
+  self : SampleGrid,
+  other : SampleGrid,
+  num : BigInt,
+  den : BigInt,
+) -> Bool {
+  let e = if self.exponent < other.exponent {
+    self.exponent
+  } else {
+    other.exponent
+  }
+  let left = (other.divisor * num) << (self.exponent - e)
+  let right = (self.divisor * den) << (other.exponent - e)
+  if left == right {
+    return self.values == other.values
+  }
+  for i, v in self.values {
+    if v * left != other.values[i] * right {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn Spectrum::mean_transmission(
+  self : Spectrum,
+  batch : Array[Spectrum],
+  anchor : TransmissionReference,
+  base : OpticalSource,
+) -> Spectrum raise SpectralError {
+  let t = anchor.source.sample_grid()
+  let a = base.input.sample_grid()
+  let mut uniform = true
+  let mut num = 0N
+  let mut den = 1N
+  for sample in batch {
+    let other = transmission_reference(sample)
+    guard other.source.optical is Some(src) else {
+      // A flat dark scan is a zero-gain row. Its offset is already in
+      // the actual mean. Never infer constancy from displayed samples.
+      let dark = sample.sample_grid().values
+      if dark.all(v => v == dark[0]) {
+        continue
+      }
+      return self
+    }
+    guard src.from_absorbance && src.measured == base.measured else {
+      return self
+    }
+    let top = if src.percent && !base.percent { 100N } else { 1N }
+    let bottom = if base.percent && !src.percent { 100N } else { 1N }
+    if !t.same_scaled(other.source.sample_grid(), top, bottom) ||
+      !a.same_scaled(src.input.sample_grid(), 1N, 1N) {
+      return self
+    }
+    let d = other.divisor * bottom
+    guard common_divisor(den, d) is Some(next) else { return self }
+    num = num * (next / den) + top * other.factor * (next / d)
+    den = next
+    uniform = uniform && other.uniform
+  }
+  if num.is_zero() {
+    return self
+  }
+  let d = den * BigInt::from_int(batch.length())
+  let h = grid_gcd(num.abs(), d)
+  self.reconcile_transmission({
+    ..anchor,
+    factor: num / h,
+    divisor: d / h,
+    uniform,
+  })
 }
 
 ///|

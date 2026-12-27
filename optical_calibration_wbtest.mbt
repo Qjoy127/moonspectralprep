@@ -564,3 +564,193 @@ test "unequal gains and opposite offsets can cancel in a batch" {
     (absorbance(split).values()[0] - 0.3010299956639812).abs() < 1.0e-15,
   )
 }
+
+///|
+test "a constant batch row has zero gain even in first position" {
+  let x = [0.0, 1.0, 16.0]
+  for per in [true, false] {
+    for m in [0.0625, 0.06250000000000001] {
+      let a = spectrum(x, [0.0, m, 1.0])
+      let t = transmittance(a, percent=per)
+      for bias in [0.0, 0.125] {
+        let dark = affine_intensity(t, 0.0, -bias)
+        let hi = affine_intensity(t, 2.0, bias)
+        for rows in [[hi, dark], [dark, hi], [t, hi, dark]] {
+          let s = absorbance(summarize_batch(rows).mean_spectrum, percent=per)
+          assert_eq(
+            integrate_band(s, 0.0, 16.0, remove_chord=true).area,
+            (m - 0.0625) * 8.0,
+          )
+        }
+      }
+    }
+  }
+}
+
+///|
+test "averaging with a dark scan preserves a weaker than displayed deficit" {
+  let y = [0.0, 1.0e-30, 0.0]
+  let a = spectrum([0.0, 1.0, 2.0], y)
+  let t = transmittance(a)
+  let blank = a.with_values([0.0, 0.0, 0.0])
+  for pair in [[blank, t], [t, blank]] {
+    let restored = affine_intensity(
+      summarize_batch(pair).mean_spectrum,
+      2.0,
+      0.0,
+    )
+    assert_eq(absorbance(restored).values(), y)
+  }
+}
+
+///|
+test "batch calibration checks actual transmission units" {
+  let x = [0.0, 1.0, 16.0]
+  let t = transmittance(spectrum(x, [0.0, 0.0625, 1.0]))
+  let h = affine_intensity(t, 100.0, 0.0)
+  let lo = affine_intensity(t, -98.0, 0.0)
+  for pair in [[h, lo], [lo, h]] {
+    let a = absorbance(summarize_batch(pair).mean_spectrum)
+    assert_eq(integrate_band(a, 0.0, 16.0, remove_chord=true).area, 0.0)
+  }
+}
+
+///|
+test "a reference that only appears constant still changes the sample" {
+  let x = [0.0, 1.0, 2.0]
+  let t = transmittance(spectrum(x, [0.0, 0.25, 0.5]))
+  let dark = affine_intensity(spectrum(x, [0.0, -1.0e-20, 0.0]), 1.0, 0.125)
+  let u = affine_intensity(t, 2.0, -0.125)
+  for rows in [[dark, u], [u, dark]] {
+    let a = absorbance(summarize_batch(rows).mean_spectrum)
+    assert_true(integrate_band(a, 0.0, 2.0, remove_chord=true).area > 0.0)
+  }
+}
+
+///|
+test "OD windows retain exact rational and shared irrational transmission ratios" {
+  for
+    v in [
+      [1.0, 8.0, 1.0, 8.0, 27.0],
+      [5.0, 8.0, 3.0, 40.0, 27.0],
+      [3.0, 24.0, 2.0, 24.0, 81.0],
+    ] {
+    for k in [1.0, 0.0078125] {
+      let s = spectrum(regular_axis(0.0, 4.0, 5), v.map(y => y * k))
+      let steps : Array[Step] = [
+        Absorbance(k == 1.0),
+        LocalPolynomial(3, 0, 0),
+        Transmittance(k == 1.0),
+        Crop(1.0, 3.0),
+      ]
+      let line = PolynomialBaseline([true, false, true], 1)
+      for norm in [RangeNormalize, UnitVector, Snv] {
+        expect_degenerate(s, [..steps, line, norm])
+      }
+      expect_degenerate(s, [..steps, LocalPolynomial(3, 2, 1), RangeNormalize])
+      let changed = s.values()
+      changed[3] = changed[3] * 1.0000000000000002
+      let peak = pipeline([..steps, line, RangeNormalize]).run(
+        s.with_values(changed),
+      )
+      assert_eq(peak.spectrum.values(), [0.0, 1.0, 0.0])
+    }
+  }
+}
+
+///|
+test "zero net T at a smoothed dark reference is not a physical signal" {
+  for q in 1..<=50 {
+    let d = q.to_double()
+    let s = spectrum([0.0, 2.0, 5.0], [d / 2.0, d, 2.0 * d])
+    let a = local_polynomial(absorbance(s, percent=true), window=3, degree=0)
+    let net = affine_intensity(transmittance(a, percent=true), 1.0, -d)
+    assert_eq(net.values(), [0.0, 0.0, 0.0])
+    expect_degenerate(net, [UnitVector])
+    assert_true(
+      try {
+        ignore(absorbance(net, percent=true))
+        false
+      } catch {
+        Invalid(_) => true
+        e => raise e
+      },
+    )
+  }
+}
+
+///|
+test "smoothing logarithms of perfect powers preserves the fitted multiplier" {
+  // The residual orders [1,-3,3,-1,0] annihilate moments 0..2.
+  for degree in 0..<=2 {
+    let s = spectrum([1.0, 3.0, 5.0, 7.0, 9.0], [6.0, 0.375, 24.0, 1.5, 3.0])
+    expect_degenerate(s, [
+      Absorbance(true),
+      LocalPolynomial(5, degree, 0),
+      Transmittance(true),
+      Affine(1.0, -3.0),
+      UnitVector,
+    ])
+  }
+}
+
+///|
+test "a measured plateau stays flat across a factor partition" {
+  let y : Array[Double] = [
+    3.0, 13.0, 17.0, 19.0, 23.0, 29.0, 31.0, 37.0, 41.0, 43.0, 47.0, 53.0, 59.0,
+    61.0, 67.0, 71.0, 84.0, 84.0, 84.0, 89.0, 97.0, 101.0, 103.0, 107.0, 109.0, 113.0,
+    127.0, 131.0, 137.0, 139.0, 149.0, 151.0, 157.0, 163.0,
+  ].map(a => a / 4.0)
+  let s = spectrum(regular_axis(0.0, 33.0, 34), y)
+  let steps : Array[Step] = [Absorbance(true), Crop(16.0, 18.0), RangeNormalize]
+  expect_degenerate(s, steps)
+  y[17] = 20.999999999999996
+  assert_eq(pipeline(steps).run(s.with_values(y)).spectrum.values(), [
+    0.0, 1.0, 0.0,
+  ])
+}
+
+///|
+test "mean measured OD is a logarithm of the combined product" {
+  let x = [0.0, 1.0, 2.0]
+  let a = absorbance(spectrum(x, [63.0, 3.0, 63.0]), percent=true)
+  for v in [21.0, 20.999999999999996] {
+    let b = absorbance(spectrum(x, [1.0, v, 1.0]), percent=true)
+    for rows in [[a, b], [b, a]] {
+      let m = summarize_batch(rows).mean_spectrum
+      if v == 21.0 {
+        expect_degenerate(m, [RangeNormalize])
+        expect_degenerate(m, [LocalPolynomial(3, 2, 2), UnitVector])
+      } else {
+        assert_eq(range_normalize(m).values(), [0.0, 1.0, 0.0])
+      }
+    }
+  }
+}
+
+///|
+test "standardizing a reversed response cancels before batch averaging" {
+  let x = [0.0, 1.0, 2.0]
+  for center in [false, true] {
+    let a = if center {
+      snv(spectrum(x, [1.0, 2.0, 1.0]))
+    } else {
+      unit_vector(spectrum(x, [1.0, -1.0, 1.0]))
+    }
+    for v in [1.0, 1.0000000000000002] {
+      let b = if center {
+        snv(spectrum(x, [4.0, v, 4.0 * v]))
+      } else {
+        unit_vector(spectrum(x, [-3.0, 3.0, -3.0 * v]))
+      }
+      let m = summarize_batch([a, b]).mean_spectrum
+      if v == 1.0 {
+        assert_eq(m.values(), [0.0, 0.0, 0.0])
+        expect_degenerate(m, [RangeNormalize])
+        expect_degenerate(m, [UnitVector])
+      } else {
+        ignore(range_normalize(m))
+      }
+    }
+  }
+}
