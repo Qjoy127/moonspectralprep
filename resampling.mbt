@@ -242,7 +242,10 @@ pub fn resample(
       Invalid(_) | Numerical(_) => return result
       error => raise error
     }
-    return { ..result, optical: Some({ ..origin, input: selected, }), }
+    return {
+      ..result,
+      optical: Some({ ..origin, input: selected, measured: false, }),
+    }
   }
   if kept == 0 {
     return result

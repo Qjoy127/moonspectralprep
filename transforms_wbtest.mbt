@@ -1532,3 +1532,130 @@ test "a measured correction outside an absorbance band leaves its inverse unchan
     }
   }
 }
+
+///|
+test "nondecimal optical gains cannot turn a full-scale blank into a unit vector" {
+  let x = [0.0, 1.0, 2.0]
+  for per in [false, true] {
+    let full = if per { 100.0 } else { 1.0 }
+    for gain in [2.0, 4.0, 16.0, 128.0] {
+      let v = full / gain
+      let blank = spectrum(x, [v, v, v])
+      let low = (v.reinterpret_as_uint64() - 1UL).reinterpret_as_double()
+      let high = (v.reinterpret_as_uint64() + 1UL).reinterpret_as_double()
+      let weak = blank.with_values([v, low, v])
+      let t = transmittance(absorbance(blank, percent=per), percent=per)
+      let a = absorbance(affine_intensity(t, gain, 0.0), percent=per)
+      assert_eq(a.values(), [0.0, 0.0, 0.0])
+      for output in [false, true] {
+        let steps = [
+          Absorbance(per),
+          Transmittance(output),
+          Affine(gain, 0.0),
+          Absorbance(output),
+          UnitVector,
+        ]
+        expect_degenerate(blank, steps)
+        let p = pipeline(steps)
+        for q in [p, pipeline_from_json(p.to_json())] {
+          assert_eq(q.run(weak).spectrum.values(), [0.0, 1.0, 0.0])
+          assert_true(
+            try {
+              ignore(q.run(blank.with_values([v, high, v])))
+              false
+            } catch {
+              Invalid(_) => true
+              e => raise e
+            },
+          )
+        }
+      }
+    }
+  }
+}
+
+///|
+test "transmission gain cancels exact geometric and background ratios" {
+  for per in [false, true] {
+    let steps = [
+      Transmittance(per),
+      Affine(2.0, 0.0),
+      Absorbance(per),
+      UnitVector,
+    ]
+    let raw = spectrum([0.0, 1.0, 2.0, 3.0], [0.25, 1.0, 0.25, 1.0])
+    expect_degenerate(
+      raw,
+      [Absorbance(false), Resample([0.5, 1.5, 2.5]), ..steps],
+    )
+    let s = spectrum([0.0, 1.0, 2.0, 3.0, 4.0], [
+      0.75, 0.375, 0.375, 0.375, 0.75,
+    ])
+    let bg = [
+      Absorbance(false),
+      PolynomialBaseline([true, false, false, false, true], 0),
+      Crop(1.0, 3.0),
+      ..steps,
+    ]
+    expect_degenerate(s, bg)
+    let peak = s.with_values([0.75, 0.375, 0.1875, 0.375, 0.75])
+    assert_eq(pipeline(bg).run(peak).spectrum.values(), [0.0, 1.0, 0.0])
+  }
+}
+
+///|
+test "reciprocal gains retain nonzero absorbance below transmission resolution" {
+  let s = spectrum([0.0, 1.0, 2.0], [0.0, 1.0e-75, 0.0])
+  for gain in [2.0, 8.0, 0.125] {
+    let p = pipeline([
+      Transmittance(false),
+      Affine(gain, 0.0),
+      Affine(1.0 / gain, 0.0),
+      Absorbance(false),
+    ])
+    assert_eq(p.run(s).spectrum.values(), s.values())
+  }
+}
+
+///|
+test "measured full scale uses the same reference with or without optical round trip" {
+  let x = [0.0, 1.0, 2.0]
+  for per in [false, true] {
+    let full = if per { 100.0 } else { 1.0 }
+    for gain in [3.0, 5.0, 7.0, 9.0, 11.0, 13.0, 19.0, 23.0, 32.0] {
+      let v = full / gain
+      if v * gain != full {
+        continue
+      }
+      let blank = spectrum(x, [v, v, v])
+      let low = (v.reinterpret_as_uint64() - 2UL).reinterpret_as_double()
+      for s in [blank, blank.with_values([v, low, v])] {
+        let direct = absorbance(affine_intensity(s, gain, 0.0), percent=per)
+        let t = transmittance(absorbance(s, percent=per), percent=per)
+        let a = absorbance(affine_intensity(t, gain, 0.0), percent=per)
+        assert_eq(a.values(), direct.values())
+      }
+    }
+  }
+}
+
+///|
+test "optical gains with no full-scale channel retain every small deficit" {
+  for per in [false, true] {
+    for gain in [2.0, 4.0, 8.0, 16.0] {
+      let v = (if per { 100.0 } else { 1.0 }) / gain
+      let y = [1UL, 2UL, 3UL].map(i => {
+        (v.reinterpret_as_uint64() - i).reinterpret_as_double()
+      })
+      let s = spectrum([0.0, 1.0, 2.0], y)
+      for op in [UnitVector, Affine(4503599627370496.0, 0.0)] {
+        let ops = [Affine(gain, 0.0), Absorbance(per), op]
+        let expected = pipeline(ops).run(s).spectrum.values()
+        let p = pipeline([Absorbance(per), Transmittance(per), ..ops])
+        for q in [p, pipeline_from_json(p.to_json())] {
+          assert_eq(q.run(s).spectrum.values(), expected)
+        }
+      }
+    }
+  }
+}

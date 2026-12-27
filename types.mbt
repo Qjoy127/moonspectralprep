@@ -11,6 +11,9 @@ pub(all) suberror SpectralError {
 // Only a single source is retained; it never carries another source.
 priv struct OpticalSource {
   input : Spectrum
+  // A measured transmission defines its own full-scale reference. A
+  // synthesized one may encode a real absorbance too small to see in T.
+  measured : Bool
   from_absorbance : Bool
   percent : Bool
 }

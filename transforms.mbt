@@ -73,7 +73,7 @@ pub fn affine_intensity(
   // A uniform gain on transmission is a common offset in absorbance.
   // An additive dark correction is not, so it invalidates the inverse.
   if origin.from_absorbance && scale > 0.0 {
-    let (delta, multiplier, divisor) = gain_shift(scale)
+    let (delta, unit, multiplier, divisor) = gain_shift(scale)
     // Use the same decimal ratio on both optical grids. Multiplying by
     // binary 0.1 leaves a hidden positive signal after subtracting 1 from
     // 10 * 0.1. A neighbouring gain is NOT a verified decimal ratio.
@@ -97,13 +97,19 @@ pub fn affine_intensity(
         origin.input,
         from_absorbance=true,
         percent=!origin.percent,
+        measured=origin.measured,
       )
     }
-    let shifted = affine_values(origin.input, 1.0, delta)
+    let shifted = if unit == 1N {
+      affine_values(origin.input, 1.0, grid_value(delta, unit, 0))
+    } else {
+      origin.input.shift_absorbance(delta, unit)
+    }
     return calibrated.optical_result(
       shifted,
       from_absorbance=true,
       percent=origin.percent,
+      measured=origin.measured,
     )
   }
   let result = affine_values(input, scale, offset)
@@ -120,7 +126,10 @@ pub fn affine_intensity(
       return result
     }
     if scaled.values.all(fn(t) { t >= 2.2250738585072014e-308 && t <= full }) {
-      return { ..result, optical: Some({ ..origin, input: scaled, }), }
+      return {
+        ..result,
+        optical: Some({ ..origin, input: scaled, measured: false, }),
+      }
     }
   }
   result
@@ -130,18 +139,71 @@ pub fn affine_intensity(
 // Decimal gains are the rounded representations of exact unit changes.
 // A log quotient can miss the integer by one ulp. Verify the proposed
 // power of ten against its correctly rounded value, not a tolerance.
-fn gain_shift(scale : Double) -> (Double, BigInt, BigInt) raise SpectralError {
+fn gain_shift(
+  scale : Double,
+) -> (BigInt, BigInt, BigInt, BigInt) raise SpectralError {
   let delta = -@math.ln(scale) / @math.ln(10.0)
   let k = (delta.abs() + 0.5).to_int()
   let ten = 10N.pow(BigInt::from_int(k))
   if scale < 1.0 {
     if scale == grid_value(1N, ten, 0) {
-      return (k.to_double(), 1N, ten)
+      return (BigInt::from_int(k), 1N, 1N, ten)
     }
   } else if scale == grid_value(ten, 1N, 0) {
-    return (-k.to_double(), ten, 1N)
+    return (-BigInt::from_int(k), 1N, ten, 1N)
   }
-  (delta, 1N, 1N)
+  // A measured absorbance and its calibration must use the SAME log
+  // grid. A Double approximation to log10(2) would survive subtraction
+  // from -log10(1/2), producing a nonzero, normalizable blank.
+  let e = grid_exponent([scale, 1.0])
+  let n = grid_integer(scale, e)
+  let d = grid_integer(1.0, e)
+  let ln2 = transmission_ln(2N, 1N)
+  let ln10 = 3N * ln2 + transmission_ln(5N, 4N)
+  let logs = [0N]
+  if n > d {
+    optical_logs([d], n, ln2, 0, 1, logs)
+    (-logs[0], ln10, 1N, 1N)
+  } else {
+    optical_logs([n], d, ln2, 0, 1, logs)
+    (logs[0], ln10, 1N, 1N)
+  }
+}
+
+///|
+// Add a common rational offset, keeping the original channel differences.
+// Retain a shared divisor even when a pipeline applies several gains.
+fn Spectrum::shift_absorbance(
+  self : Spectrum,
+  delta : BigInt,
+  unit : BigInt,
+) -> Spectrum raise SpectralError {
+  if !self.lines.is_empty() {
+    return self.map_sections(unit, 0, delta, 0, unit)
+  }
+  let raw = self.sample_grid()
+  let (factor, shift, divisor, e) = raw.offset_map(delta, unit)
+  if self.projection is Some(p) {
+    return p.mapped(factor, shift, divisor, e).sample(self.axis)
+  }
+  let values = raw.values.map(v => v * factor + shift)
+  let grid : SampleGrid = { values, exponent: e, divisor, }
+  let y = values.map(v => grid_value(v, divisor, e))
+  { ..self.with_values(y), precise: Some(grid), }
+}
+
+///|
+fn SampleGrid::offset_map(
+  self : SampleGrid,
+  delta : BigInt,
+  unit : BigInt,
+) -> (BigInt, BigInt, BigInt, Int32) {
+  let e = if self.exponent < 0 { self.exponent } else { 0 }
+  let g = grid_gcd(self.divisor, unit)
+  let divisor = self.divisor * (unit / g)
+  let factor = (unit / g) << (self.exponent - e)
+  let shift = (delta * (self.divisor / g)) << -e
+  (factor, shift, divisor, e)
 }
 
 ///|
@@ -487,14 +549,12 @@ fn Spectrum::after_transmission_gain(
     return self
   }
   let percent = peak > 1.0
-  let (delta, _, _) = gain_shift(peak)
-  let anchor = delta + (if percent { 2.0 } else { 0.0 })
-  let ae = grid_exponent([anchor])
-  let e = if ae < a.exponent { ae } else { a.exponent }
-  let offset = grid_integer(anchor, e) * a.divisor
-  let values = a.values.map(fn(v) { ((v - low) << (a.exponent - e)) + offset })
-  let y = values.map(v => grid_value(v, a.divisor, e))
-  let grid : SampleGrid = { values, exponent: e, divisor: a.divisor, }
+  let (delta, unit, _, _) = gain_shift(peak)
+  let anchor = delta + (if percent { 2N * unit } else { 0N })
+  let (factor, offset, divisor, e) = a.offset_map(anchor, unit)
+  let values = a.values.map(fn(v) { (v - low) * factor + offset })
+  let y = values.map(v => grid_value(v, divisor, e))
+  let grid : SampleGrid = { values, exponent: e, divisor, }
   let shifted = { ..self.with_values(y), precise: Some(grid), }
   self.optical_result(shifted, from_absorbance=true, percent~)
 }
@@ -854,6 +914,7 @@ fn Spectrum::optical_result(
   input : Spectrum,
   from_absorbance~ : Bool,
   percent~ : Bool,
+  measured~ : Bool = false,
 ) -> Spectrum raise SpectralError {
   let source = { ..input, optical: None, }
   // A later gain can bring a subnormal transmission back into the normal
@@ -882,14 +943,24 @@ fn Spectrum::optical_result(
         }
       }),
     )
-    let measured = measured_absorbance(tiny, if percent { 100.0 } else { 1.0 })
-    let inverse = measured.recover_channels(source, indices)
+    let observed_log = measured_absorbance(
+      tiny,
+      if percent {
+        100.0
+      } else {
+        1.0
+      },
+    )
+    let inverse = observed_log.recover_channels(source, indices)
     return {
       ..observed,
-      optical: Some({ input: inverse, from_absorbance, percent, }),
+      optical: Some({ input: inverse, from_absorbance, percent, measured, }),
     }
   }
-  { ..self, optical: Some({ input: source, from_absorbance, percent, }), }
+  {
+    ..self,
+    optical: Some({ input: source, from_absorbance, percent, measured, }),
+  }
 }
 
 ///|
@@ -933,7 +1004,12 @@ pub fn absorbance(
       raise Invalid("transmittance outside physical interval")
     }
   }
-  if input.optical is Some(origin) && origin.from_absorbance {
+  // A measured T -> A -> T round trip must use the same full-scale
+  // reference as direct calibration (e.g. (1/3)*3 rounded to one).
+  // Do not apply this rule to T synthesized from a weak absorbance.
+  if input.optical is Some(origin) &&
+    origin.from_absorbance &&
+    !(origin.measured && input.values.contains(denominator)) {
     // Reading fractions as percentages adds log10(100) to absorbance.
     // The public domain check above still applies in the opposite direction.
     let original = if origin.percent == percent {
@@ -946,6 +1022,7 @@ pub fn absorbance(
         input,
         from_absorbance=false,
         percent~,
+        measured=true,
       )
     }
     let result = if input.values.all(fn(t) { t >= 2.2250738585072014e-308 }) {
@@ -963,12 +1040,18 @@ pub fn absorbance(
       })
       measured.recover_channels(original, indices)
     }
-    return result.optical_result(input, from_absorbance=false, percent~)
+    return result.optical_result(
+      input,
+      from_absorbance=false,
+      percent~,
+      measured=origin.measured,
+    )
   }
   measured_absorbance(input, denominator).optical_result(
     input,
     from_absorbance=false,
     percent~,
+    measured=true,
   )
 }
 
@@ -1469,7 +1552,12 @@ pub fn transmittance(
       let grid = { values: t, divisor: full, exponent: 0, }
       { ..source.with_values(y), precise: Some(grid), }
     }
-    return result.optical_result(input, from_absorbance=true, percent~)
+    return result.optical_result(
+      input,
+      from_absorbance=true,
+      percent~,
+      measured=origin.measured,
+    )
   }
   // Equal fractional absorbances differ only by exact decimal factors.
   // Express them on one grid before rounding either transmission unit.
