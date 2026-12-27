@@ -31,8 +31,20 @@ priv struct OpticalCalibration {
 }
 
 ///|
+// A single transmission before dark correction. Compare the actual
+// response with factor/divisor times this reference, never rounded T.
+// Only common affine maps commute with odd-window order statistics.
+priv struct TransmissionReference {
+  source : Spectrum
+  factor : BigInt
+  divisor : BigInt
+  uniform : Bool
+}
+
+///|
 /// Owned arrays; construction rejects nonfinite samples and unordered axes.
 struct Spectrum {
+  transmission : TransmissionReference?
   calibration : OpticalCalibration?
   optical : OpticalSource?
   // Kept only through operations that preserve the model. Construction, decoding
@@ -118,6 +130,7 @@ pub fn spectrum(
     }
   }
   {
+    transmission: None,
     calibration: None,
     optical: None,
     axis: axis.copy(),

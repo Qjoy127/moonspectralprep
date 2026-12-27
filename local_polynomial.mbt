@@ -240,6 +240,10 @@ pub fn median_filter(
   } else {
     filtered
   }
+  if input.transmission is Some(anchor) && anchor.uniform {
+    let source = median_filter(anchor.source, window~)
+    return result.reconcile_transmission({ ..anchor, source, })
+  }
   guard input.optical is Some(origin) && !origin.incomplete() else {
     return result
   }

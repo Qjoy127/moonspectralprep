@@ -346,3 +346,133 @@ test "small measured corrections to a synthetic blank survive a remote dark chan
     }
   }
 }
+
+///|
+test "opposite transmission offsets cannot create a peak, curvature or area" {
+  let x = regular_axis(0.0, 4.0, 5)
+  let a = spectrum(x, [0.125, 0.25, 0.375, 0.5, 0.625])
+  for per in [false, true] {
+    for k in [0.125, -1.0, 0.1, 1.0e30] {
+      let steps = [
+        Transmittance(per),
+        Affine(1.0, k),
+        Affine(1.0, -k),
+        Absorbance(per),
+      ]
+      let restored = pipeline(steps).run(a).spectrum
+      let residual = snip(restored, half_window=1).corrected
+      assert_eq(residual, Array::make(5, 0.0))
+      assert_eq(integrate_band(restored, 0.0, 4.0, remove_chord=true).area, 0.0)
+      for norm in [RangeNormalize, UnitVector, Snv] {
+        expect_degenerate(a, [..steps, Snip(1, true, false), norm])
+      }
+      expect_degenerate(a, [..steps, LocalPolynomial(3, 2, 2), RangeNormalize])
+    }
+  }
+}
+
+///|
+test "reversed transmission gains commute with selecting and ranking channels" {
+  let x = regular_axis(0.0, 6.0, 7)
+  let a = spectrum(x, [0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75])
+  for k in [-1.0, 2.0, -0.5] {
+    let moved = affine_intensity(transmittance(a), k, 1.0)
+    let selected = crop(median_filter(moved, window=3), 1.0, 5.0)
+    let restored = affine_intensity(selected, 1.0 / k, -1.0 / k)
+    expect_degenerate(restored, [
+      Absorbance(false),
+      Snip(1, true, false),
+      RangeNormalize,
+    ])
+    let half = affine_intensity(selected, 0.5 / k, -0.5 / k)
+    expect_degenerate(half, [
+      Absorbance(false),
+      PolynomialBaseline([true, false, false, false, true], 1),
+      RangeNormalize,
+    ])
+    let knots = resample(
+      resample(moved, [0.0, 0.5, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+      x,
+    )
+    expect_degenerate(affine_intensity(knots, 1.0 / k, -1.0 / k), [
+      Absorbance(false),
+      Snip(1, true, false),
+      UnitVector,
+    ])
+  }
+}
+
+///|
+test "transmission offsets preserve true peaks, never ignore a real correction" {
+  let x = regular_axis(0.0, 4.0, 5)
+  for peak in [5.551115123125783e-17, 1.0e-20, 1.0e-80] {
+    let a = spectrum(x, [0.0, 0.0, peak, 0.0, 0.0])
+    let moved = affine_intensity(transmittance(a), -1.0, 1.0)
+    let restored = affine_intensity(moved, -1.0, 1.0)
+    assert_eq(absorbance(restored).values(), a.values())
+  }
+  let t = transmittance(spectrum(x, Array::make(5, 0.0)))
+  let moved = affine_intensity(t, 1.0, -0.5)
+  let real = affine_intensity(moved, 1.0, 0.49999999999999994)
+  assert_true(absorbance(real).values()[0] > 0.0)
+  let flat = affine_intensity(moved, 0.0, 0.5)
+  assert_true(
+    (absorbance(flat).values()[2] - 0.3010299956639812).abs() < 1.0e-15,
+  )
+}
+
+///|
+test "individually reversed transmission backgrounds restore the absorption grid" {
+  let x = regular_axis(0.0, 4.0, 5)
+  let a = spectrum(x, [0.125, 0.25, 0.375, 0.5, 0.625])
+  let t = transmittance(a)
+  let bg = [0.5, 0.75, -0.25, 0.0, 0.0625]
+  let net = t.subtract_baseline(bg)
+  let restored = net.subtract_baseline(bg.map(v => -v))
+  expect_degenerate(restored, [
+    Absorbance(false),
+    Snip(1, true, false),
+    RangeNormalize,
+  ])
+  let shifted = affine_intensity(t, 1.0, 0.125)
+  let partial = shifted.subtract_baseline([1.0, 0.125, 0.125, 0.125, 1.0])
+  expect_degenerate(crop(partial, 1.0, 3.0), [
+    Absorbance(false),
+    Snip(1, true, false),
+    UnitVector,
+  ])
+}
+
+///|
+test "averaging common and opposite transmission offsets preserves a blank" {
+  let x = regular_axis(0.0, 4.0, 5)
+  let a = spectrum(x, [0.125, 0.25, 0.375, 0.5, 0.625])
+  let t = transmittance(a)
+  let shifted = affine_intensity(t, 1.0, 0.125)
+  let u = summarize_batch([shifted, shifted]).mean_spectrum
+  let v = summarize_batch([shifted, affine_intensity(t, 1.0, -0.125)]).mean_spectrum
+  for y in [affine_intensity(u, 1.0, -0.125), v] {
+    expect_degenerate(y, [
+      Absorbance(false),
+      Snip(1, true, false),
+      RangeNormalize,
+    ])
+  }
+}
+
+///|
+test "a physical conversion in between opposite corrections is reversible" {
+  let x = regular_axis(0.0, 4.0, 5)
+  let a = spectrum(x, [0.125, 0.25, 0.375, 0.5, 0.625])
+  let t = transmittance(a)
+  let shifted = affine_intensity(t, 1.0, 0.125)
+  for per in [false, true] {
+    let reencoded = transmittance(absorbance(shifted), percent=per)
+    let out = affine_intensity(reencoded, 1.0, if per { -12.5 } else { -0.125 })
+    expect_degenerate(out, [
+      Absorbance(per),
+      Snip(1, true, false),
+      RangeNormalize,
+    ])
+  }
+}

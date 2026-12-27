@@ -146,6 +146,36 @@ fn Spectrum::mean_inverse(
   self : Spectrum,
   batch : Array[Spectrum],
 ) -> Spectrum raise SpectralError {
+  // Averaging dark corrections on the same transmission grid is still
+  // a dark correction. Require the same unrounded forward AND inverse
+  // samples: equal displayed transmissions alone are insufficient.
+  if batch[0].transmission is Some(anchor) &&
+    anchor.source.optical is Some(base) {
+    let t = anchor.source.sample_grid()
+    let a = base.input.sample_grid()
+    let mut uniform = true
+    for sample in batch {
+      guard sample.transmission is Some(other) &&
+        other.factor * anchor.divisor == anchor.factor * other.divisor &&
+        other.source.optical is Some(src) &&
+        src.percent == base.percent &&
+        src.measured == base.measured else {
+        return self
+      }
+      let u = other.source.sample_grid()
+      let b = src.input.sample_grid()
+      if t.values != u.values ||
+        t.exponent != u.exponent ||
+        t.divisor != u.divisor ||
+        a.values != b.values ||
+        a.exponent != b.exponent ||
+        a.divisor != b.divisor {
+        return self
+      }
+      uniform = uniform && other.uniform
+    }
+    return self.reconcile_transmission({ ..anchor, uniform, })
+  }
   guard batch[0].optical is Some(first) else { return self }
   // Averaging repeated copies is the identity in either direction. Check
   // exact grids, not rounded doubles, before reusing an inverse.

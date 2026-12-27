@@ -200,6 +200,12 @@ pub fn resample(
   } else {
     sampled
   }
+  if input.transmission is Some(anchor) {
+    // Linear interpolation commutes with an affine map in transmission,
+    // not in absorbance. Resample the uncorrected transmission as well.
+    let source = resample(anchor.source, axis)
+    return result.reconcile_transmission({ ..anchor, source, })
+  }
   guard input.optical is Some(origin) else { return result }
   // Selecting channels commutes with pointwise optical conversion. Linear
   // interpolation does not commute with a logarithm or an exponential
